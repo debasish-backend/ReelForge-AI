@@ -258,7 +258,13 @@ export class ProjectsService {
 
   async createVersion(projectIdValue: string, value: unknown) {
     const projectId = parseId(projectIdValue);
-    const body = z.object({ manifest: z.unknown() }).strict().safeParse(value);
+    const body = z
+      .object({
+        manifest: z.unknown(),
+        expectedLatestVersion: z.number().int().min(1).optional(),
+      })
+      .strict()
+      .safeParse(value);
     if (!body.success)
       throw requestError("A manifest is required", body.error.issues);
     const manifest = validateManifest(body.data.manifest, projectId);
@@ -300,6 +306,16 @@ export class ProjectsService {
         where: { projectId },
         orderBy: { version: "desc" },
       });
+      if (
+        body.data.expectedLatestVersion !== undefined &&
+        body.data.expectedLatestVersion !== (latest?.version ?? 0)
+      ) {
+        throw new ConflictException({
+          code: "PROJECT_VERSION_CONFLICT",
+          message: "A newer project version has been saved",
+          details: { latestVersion: latest?.version ?? 0 },
+        });
+      }
       const version = (latest?.version ?? 0) + 1;
       const snapshot = await transaction.projectVersion.create({
         data: {

@@ -74,6 +74,7 @@ function renderApp() {
 describe("ReelForge library and projects", () => {
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     window.history.pushState({}, "", "/");
     socketOn.mockReset();
@@ -182,16 +183,15 @@ describe("ReelForge library and projects", () => {
     expect(
       await screen.findByRole("heading", { name: "Kitchen story" }),
     ).toBeTruthy();
-    const videos = await screen.findAllByLabelText("Preview sample.mp4");
-    const video = videos[0] as HTMLVideoElement;
-    expect(video.controls).toBe(true);
-    expect(video.preload).toBe("none");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add sample.mp4 to timeline" }),
+    );
+    const video = (await screen.findByLabelText(
+      "Preview sample.mp4",
+    )) as HTMLVideoElement;
+    expect(video.preload).toBe("metadata");
     expect(video.src).toBe(
       `http://127.0.0.1:3000/api/v1/assets/${assetId}/content`,
-    );
-
-    fireEvent.click(
-      screen.getAllByRole("button", { name: "Add to project" })[0],
     );
     await waitFor(() =>
       expect(
@@ -210,7 +210,8 @@ describe("ReelForge library and projects", () => {
     expect(
       JSON.parse(savedVersion?.body ?? "{}").manifest.tracks[0].assetId,
     ).toBe(assetId);
-    fireEvent.click(screen.getByRole("button", { name: "Queue preview" }));
+    await screen.findByText("Saved · Version 2");
+    fireEvent.click(screen.getByRole("button", { name: "Preview render" }));
     expect(
       await screen.findByRole("heading", { name: "Render queue" }),
     ).toBeTruthy();
@@ -220,9 +221,144 @@ describe("ReelForge library and projects", () => {
         new URL(call.url).pathname === "/api/v1/render-jobs",
     );
     expect(JSON.parse(queuedCall?.body ?? "{}")).toMatchObject({
-      projectVersionId: "version-1",
+      projectVersionId: "version-2",
       profile: "preview",
     });
+  });
+
+  it("edits a reel in the timeline, previews it, autosaves, and queues the saved version", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    window.history.pushState({}, "", `/projects/${projectId}`);
+    let latestVersion = project.latestVersion;
+    const savedManifests: Array<typeof emptyManifest> = [];
+    const queueBodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        let body: unknown = {};
+        if (url.pathname.endsWith("/health"))
+          body = { status: "ok", service: "api" };
+        else if (url.pathname === `/api/v1/projects/${projectId}`)
+          body = { ...project, latestVersion };
+        else if (url.pathname === "/api/v1/assets")
+          body = { items: [asset], total: 1, page: 1, pageSize: 100 };
+        else if (
+          url.pathname === `/api/v1/projects/${projectId}/versions` &&
+          method === "GET"
+        )
+          body = {
+            items: [latestVersion],
+            total: latestVersion.version,
+            page: 1,
+            pageSize: 50,
+          };
+        else if (
+          url.pathname === `/api/v1/projects/${projectId}/versions` &&
+          method === "POST"
+        ) {
+          const sent = JSON.parse(String(init?.body)) as {
+            manifest: typeof emptyManifest;
+            expectedLatestVersion: number;
+          };
+          savedManifests.push(sent.manifest);
+          latestVersion = {
+            id: `version-${latestVersion.version + 1}`,
+            projectId,
+            version: latestVersion.version + 1,
+            manifest: sent.manifest,
+            createdAt: new Date().toISOString(),
+          };
+          body = latestVersion;
+        } else if (
+          url.pathname === "/api/v1/render-jobs" &&
+          method === "POST"
+        ) {
+          queueBodies.push(JSON.parse(String(init?.body)));
+          body = {
+            id: "018f7f5a-3b2c-7abc-8def-555555555555",
+            projectVersionId: latestVersion.id,
+            projectName: "Kitchen story",
+            versionNumber: latestVersion.version,
+            profile: "final",
+            status: "QUEUED",
+            progress: 0,
+            sequence: 0,
+            attemptCount: 0,
+            cancelRequested: false,
+            createdAt: new Date().toISOString(),
+            attempts: [],
+            export: null,
+          };
+        } else if (url.pathname === "/api/v1/render-jobs")
+          body = { items: [], total: 0, page: 1, pageSize: 50 };
+        return { ok: true, status: 200, json: async () => body };
+      }),
+    );
+    renderApp();
+
+    expect(await screen.findByRole("heading", { name: "Canvas" })).toBeTruthy();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Add sample.mp4 to timeline" }),
+    );
+    expect(await screen.findByLabelText("Preview sample.mp4")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Add text layer/ }));
+    const textInput = screen.getByRole("textbox", { name: "Text content" });
+    fireEvent.change(textInput, { target: { value: "नमस्ते, reel" } });
+    expect((textInput as HTMLTextAreaElement).value).toBe("नमस्ते, reel");
+
+    fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole("textbox", {
+            name: "Text content",
+          }) as HTMLTextAreaElement
+        ).value,
+      ).not.toBe("नमस्ते, reel"),
+    );
+    fireEvent.keyDown(window, { key: "y", ctrlKey: true });
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole("textbox", {
+            name: "Text content",
+          }) as HTMLTextAreaElement
+        ).value,
+      ).toBe("नमस्ते, reel"),
+    );
+
+    fireEvent.change(screen.getByRole("slider", { name: "Playhead" }), {
+      target: { value: "30" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Split/ }));
+    expect(screen.getByText("3 layers")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+
+    await waitFor(() => expect(savedManifests.length).toBeGreaterThan(0), {
+      timeout: 4000,
+    });
+    await screen.findByText(/Saved · Version/);
+    fireEvent.click(screen.getByRole("button", { name: /Export video/ }));
+    expect(
+      await screen.findByRole("heading", { name: "Render queue" }),
+    ).toBeTruthy();
+    expect(queueBodies[0]).toMatchObject({
+      projectVersionId: latestVersion.id,
+      profile: "final",
+    });
+    expect(
+      (
+        latestVersion.manifest.tracks as Array<{
+          type: string;
+          content?: string;
+        }>
+      ).some(
+        (track) => track.type === "text" && track.content === "नमस्ते, reel",
+      ),
+    ).toBe(true);
   });
 
   it("shows persisted queue progress, retries failures, and links verified exports", async () => {

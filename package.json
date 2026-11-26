@@ -9,6 +9,7 @@
     "typecheck": "corepack pnpm -r typecheck",
     "lint": "corepack pnpm -r lint",
     "test": "corepack pnpm -r test",
+    "test:e2e": "corepack pnpm --filter @reelforge/web test:e2e",
     "db:deploy": "corepack pnpm --filter @reelforge/api db:deploy",
     "db:generate": "corepack pnpm --filter @reelforge/api db:generate"
   },

@@ -331,6 +331,13 @@ describe("projects and local media library integration", () => {
     );
     expect(version.response.status).toBe(201);
     expect((version.value as Record<string, unknown>).version).toBe(2);
+    const staleVersion = await jsonRequest(
+      `/projects/${projectId}/versions`,
+      "POST",
+      { manifest: snapshotManifest, expectedLatestVersion: 1 },
+    );
+    expect(staleVersion.response.status).toBe(409);
+    expect(staleVersion.value.code).toBe("PROJECT_VERSION_CONFLICT");
     const queuedRender = await jsonRequest("/render-jobs", "POST", {
       projectVersionId: (version.value as Record<string, unknown>).id,
       profile: "preview",

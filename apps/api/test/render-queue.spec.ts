@@ -6,7 +6,7 @@ import { io, type Socket } from "socket.io-client";
 import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -351,6 +351,178 @@ describe("durable render queue", () => {
     expect(reconnected.attemptCount).toBe(1);
     expect(reconnected.attempts).toHaveLength(1);
     expect(reconnected.export.id).toBeTruthy();
+  });
+
+  it("renders the editor text position and frame interval into the matching preview frames", async () => {
+    const imagePath = resolve(tempRoot, "editor-green-fixture.png");
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:s=360x640:d=1",
+        "-frames:v",
+        "1",
+        "-threads",
+        "1",
+        "-y",
+        imagePath,
+      ],
+      { windowsHide: true, timeout: 30_000 },
+    );
+    const fontPath = resolve(
+      repositoryRoot,
+      "storage/fonts/NotoSans-ReelForge.ttf",
+    );
+    if (!existsSync(fontPath)) {
+      await execFileAsync(
+        "uv",
+        [
+          "run",
+          "--directory",
+          workerRoot,
+          "python",
+          "-m",
+          "reelforge_worker.font_setup",
+        ],
+        {
+          cwd: repositoryRoot,
+          env: process.env,
+          windowsHide: true,
+          timeout: 60_000,
+        },
+      );
+    }
+    const importAsset = async (kind: "image" | "font", path: string) => {
+      const fileName = path.split(/[\\/]/).pop() ?? `fixture.${kind}`;
+      const query = new URLSearchParams({
+        kind,
+        name: fileName,
+        license:
+          kind === "font"
+            ? "SIL Open Font License 1.1"
+            : "Synthetic generated fixture",
+        source:
+          kind === "font"
+            ? "Noto Sans, Fontsource OFL bundle"
+            : "Generated with FFmpeg color filter",
+      });
+      const response = await fetch(`${baseUrl}/assets/import?${query}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: new Uint8Array(await readFile(path)),
+      });
+      const result = (await response.json()) as {
+        asset?: { id: string };
+        code?: string;
+      };
+      expect(response.status).toBe(201);
+      expect(result.asset?.id).toBeTruthy();
+      return result.asset!.id;
+    };
+    const imageId = await importAsset("image", imagePath);
+    const fontId = await importAsset("font", fontPath);
+    const created = await api("/projects", "POST", {
+      name: "Editor parity fixture",
+    });
+    const projectId = String(created.json.id);
+    const manifest = {
+      ...created.json.latestVersion.manifest,
+      composition: { width: 360, height: 640, fps: 30, durationFrames: 120 },
+      tracks: [
+        {
+          id: randomUUID(),
+          type: "image",
+          zIndex: 0,
+          startFrame: 0,
+          durationFrames: 120,
+          assetId: imageId,
+          sourceStartFrame: 0,
+          fit: "cover",
+          transform: { x: 0, y: 0, scale: 1, rotation: 0 },
+          effects: [],
+        },
+        {
+          id: randomUUID(),
+          type: "text",
+          zIndex: 1,
+          startFrame: 30,
+          durationFrames: 30,
+          content: "OK",
+          fontAssetId: fontId,
+          fontSize: 40,
+          color: "#ff0000",
+          alignment: "center",
+          position: { x: 0.25, y: 0.75 },
+          maxWidth: 0.3,
+          animation: "none",
+        },
+      ],
+    };
+    const version = await api(`/projects/${projectId}/versions`, "POST", {
+      manifest,
+    });
+    expect(version.response.status).toBe(201);
+    const job = await createJob(String(version.json.id));
+    const completed = await waitForJob(
+      job.id,
+      (value) => value.status === "COMPLETED",
+    );
+    expect(completed.export.metadata).toMatchObject({
+      width: 360,
+      height: 640,
+      fps: 30,
+    });
+    const output = resolve(tempRoot, "editor-parity.mp4");
+    const download = await fetch(
+      `${baseUrl.replace("/api/v1", "")}${completed.export.downloadUrl}`,
+    );
+    expect(download.status).toBe(200);
+    await writeFile(output, new Uint8Array(await download.arrayBuffer()));
+    const frames = [20, 40, 65].map((frame) =>
+      resolve(tempRoot, `editor-parity-${frame}.png`),
+    );
+    for (const [index, frame] of [20, 40, 65].entries()) {
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          output,
+          "-vf",
+          `select=eq(n\\,${frame})`,
+          "-vsync",
+          "0",
+          "-frames:v",
+          "1",
+          "-y",
+          frames[index]!,
+        ],
+        { windowsHide: true, timeout: 30_000 },
+      );
+    }
+    const python = resolve(workerRoot, ".venv/Scripts/python.exe");
+    const analysis = await execFileAsync(
+      python,
+      [
+        "-c",
+        "from PIL import Image\nimport sys\npaths=sys.argv[1:]\nimages=[Image.open(path).convert('RGB') for path in paths]\nroi=(0,400,180,550)\ndef red_pixels(image):\n crop=image.crop(roi)\n points=[(x,y) for y in range(crop.height) for x in range(crop.width) if (p:=crop.getpixel((x,y)))[0]>150 and p[1]<110 and p[2]<120]\n return len(points), (roi[0]+min(x for x,y in points), roi[1]+min(y for x,y in points), roi[0]+max(x for x,y in points), roi[1]+max(y for x,y in points)) if points else None\ncounts=[red_pixels(image) for image in images]\nprint(counts)\nassert counts[0][0] == 0 and counts[2][0] == 0, 'Text must be absent before frame 30 and from frame 60 onward'\nassert counts[1][0] > 50, 'Text must be present during frames 30 through 59'\nleft,top,right,bottom=counts[1][1]\nassert 55 <= (left+right)/2 <= 125, 'Rendered text is not near the editor x position'\nassert 440 <= top < bottom <= 535, 'Rendered text is not near the editor y position'",
+        ...frames,
+      ],
+      {
+        cwd: repositoryRoot,
+        env: process.env,
+        windowsHide: true,
+        timeout: 30_000,
+      },
+    );
+    expect(analysis.stdout).toMatch(/\(/);
   });
 
   it("cancels queued and active jobs and allows an explicit retry with a new attempt ID", async () => {

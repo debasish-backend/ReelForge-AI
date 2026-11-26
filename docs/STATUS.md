@@ -1,8 +1,8 @@
 # ReelForge AI implementation status
 
 Last updated: 2026-11-26
-Current phase: 04 — Durable asynchronous render queue
-Overall state: Phases 01–04 implemented and locally verified on Windows. Stop at the Phase 04 boundary. Phase 03's interactive browser seek remains unverified; its HTTP byte-range behavior is covered by integration tests.
+Current phase: 05 — Visual editor
+Overall state: Phases 01–05 implemented and locally verified on Windows. Stop at the Phase 05 boundary. Phase 03's interactive browser seek remains unverified; its HTTP byte-range behavior is covered by integration tests.
 
 ## Architecture decisions
 
@@ -51,6 +51,25 @@ Overall state: Phases 01–04 implemented and locally verified on Windows. Stop 
 - Added actual Socket.IO `render.progress` and `render.status` events. The UI's `/renders` screen shows persisted status/progress, attempt history and errors; it has cancellation, explicit retry and export download controls. It polls REST on a timer and refreshes on socket events/reconnect.
 - Project screens can queue preview/final jobs from an immutable version. Referenced assets remain protected while a job is queued, active or retryable, then are released after completion/cancellation.
 - Added real-worker integration tests using temporary SQLite/storage roots and synthetic FFmpeg output for sequential jobs, MP4 verification/download ranges, API restart/reconciliation, Socket.IO events, queued/active cancellation, explicit retries, timeout handling and asset retention. Added worker idempotency and interrupted-status recovery tests.
+
+## Phase 05 completed
+
+- Replaced the project snapshot-only view with an editable visual studio: media bin, 9:16 canvas preview, inspector, transport and multitrack timeline. The project view retains project rename/delete, asset browsing, version history and existing render queue integration.
+- Added editor operations for adding media/text tracks, selection, drag positioning, trim handles, frame snapping, split, layer ordering, timing and typography controls, fit/scale/effects, sequence FPS/duration, text animation, audio gain/fades and playback/seek.
+- Added keyboard controls for undo/redo, delete, play/pause, split and frame stepping. Controls expose accessible labels and the workspace adapts for narrower screens.
+- Added immutable version autosave with a debounce, expected-latest-version compare-and-swap at the API, and a recoverable conflict flow to save edits as a new version or reload the latest version. Preview/export queue actions wait for the latest save.
+- Added editor-model unit tests and an Edge Playwright workflow covering media import to timeline, trim by pointer, text editing, undo/redo, split, playback, autosave, reopen, preview and final queue action.
+- Added an FFmpeg integration fixture that renders an editor manifest through the actual worker and checks extracted frames for text visibility only during its track interval and at the expected canvas position.
+- Browser canvas text anchoring mirrors the worker's safe-area placement rules. Visual transforms/effects and audio fades are reflected in the local browser preview.
+
+## Files created or changed in Phase 05
+
+- Web editor: `apps/web/src/ui/VisualEditor.tsx`, `apps/web/src/ui/editor-model.ts`, `apps/web/src/ui/editor.css`, `apps/web/src/ui/App.tsx`.
+- Web tests/config: `apps/web/src/ui/editor-model.test.ts`, `apps/web/src/ui/App.test.tsx`, `apps/web/e2e/editor.spec.ts`, `apps/web/playwright.config.ts`, `apps/web/run-e2e.mjs`, `apps/web/vite.config.ts`.
+- API optimistic versioning: `apps/api/src/projects/projects.service.ts`, `apps/api/test/projects-assets.spec.ts`.
+- Render parity fixture: `apps/api/test/render-queue.spec.ts`.
+- Dependencies and docs/ignore rules: `apps/web/package.json`, root `package.json`, `pnpm-lock.yaml`, `.gitignore`, `docs/STATUS.md`.
+- Browser automation uses pinned `@playwright/test@1.65.1` and installed Microsoft Edge; API/browser E2E fixtures use isolated test state. Runtime app storage was not migrated or changed during Phase 05 verification.
 
 ## Files created or changed in Phase 04
 
@@ -129,6 +148,29 @@ Phase 04 Windows verification, 2026-11-26:
 - Phase 04 test migrations were applied to fresh temporary SQLite databases. Existing `storage/database/reelforge.db` was not used or changed.
 - Final Phase 04 rerun after reconciling this status document: `corepack pnpm build`, `corepack pnpm typecheck`, `corepack pnpm lint`, and `corepack pnpm test` all passed; the test command reported API 6, web 3, and render-schema 2 tests (11 total). `uv run --directory services/media-engine pytest -q` passed 14 tests and `uv run --directory services/media-engine ruff check .` passed. The Python run reported one upstream Starlette/AnyIO deprecation warning. Prettier check passed for changed TypeScript, TSX, CSS, README and status files. Corepack and uv caches were directed to workspace-local directories because the default user-profile cache paths are outside this environment's writable boundary.
 
+Phase 05 Windows verification, 2026-11-26:
+
+- `corepack pnpm test` — passed: API 7 tests across 3 suites (including real FFmpeg render-queue integration), web 7 tests, render-schema 2 tests (16 total).
+- `corepack pnpm --filter @reelforge/web test:e2e` — passed: 1 Microsoft Edge workflow; dragged a timeline trim handle, edited text, exercised undo/redo/split/playback, waited for autosave, reopened the saved version and queued final export.
+- `corepack pnpm build` — passed for all TypeScript workspaces; Nest API build and Vite production bundle completed.
+- `corepack pnpm typecheck` — passed across all TypeScript workspaces.
+- `corepack pnpm lint` — passed across all TypeScript workspaces.
+- `uv run --directory services/media-engine pytest -q` — passed: 14 tests, including worker rendering; one upstream Starlette/AnyIO `BlockingPortal` deprecation warning remains.
+- `uv run --directory services/media-engine ruff check .` — passed.
+- `corepack pnpm install --frozen-lockfile` — passed; lockfile is current with pinned Playwright dependency.
+- `corepack pnpm exec prettier --check <Phase 05 source, tests, configuration and docs>` — passed; `git diff --check` passed (Git emitted only its configured LF-to-CRLF notices).
+- The render-queue suite generated and rendered a real synthetic fixture through FFmpeg and inspected extracted MP4 frames. The short red text fixture was absent before and after its configured interval and appeared inside its expected position bounds during that interval.
+- The browser E2E uses mocked HTTP/socket API responses for deterministic UI workflow. API compare-and-swap and actual worker/render integration are covered by separate API integration tests. Test state is isolated; the default local DB and user assets were not modified.
+
+## Phase 05 acceptance criteria
+
+- Create/edit a reel using media and text controls, autosave it and reopen the saved version — PASS in the Edge workflow and component workflow; API persists immutable versions with optimistic conflict detection.
+- Undo and redo timeline edits — PASS in editor model/component tests and Edge workflow.
+- Preview playback and queue an export from the saved version — PASS in Edge workflow; queue/export backend remains covered by real API/worker tests.
+- Compare editor placement and timing to an actual render — PASS for the generated text fixture: the browser helper mirrors worker safe-area placement rules; FFmpeg output frame checks verify its configured time interval and position.
+- Main Playwright workflow — PASS in installed Microsoft Edge, 1 test.
+- Workspace regression verification — PASS: build, typecheck, lint, 16 TypeScript tests, 14 Python tests and Ruff; see Phase 05 Windows verification.
+
 ## Phase 02 acceptance criteria
 
 - Worker CLI and authenticated render/status/cancel endpoints — PASS; CLI and HTTP path each completed a real render.
@@ -165,6 +207,8 @@ Phase 04 Windows verification, 2026-11-26:
 - Asset uploads use a bounded raw `application/octet-stream` request with kind/name/license/source query parameters rather than multipart form data. The UI handles this transport internally.
 - Worker crash recovery was exercised by restoring a persisted active status into a fresh manager instance; abrupt OS process termination while FFmpeg is running was not tested. API restart during a live render and reconciliation of the same attempt were integration-tested.
 - The API queue uses a 16-minute default timeout and the worker's existing 15-minute FFmpeg timeout. Actual timeout handling is tested by aging the temporary persisted start timestamp; a wall-clock 16-minute wait was not performed.
+- Browser preview is a lightweight HTML/CSS approximation. Text wrapping and font rasterization can differ from FFmpeg; render parity has been checked against a short fixture, not exhaustive scripts, fonts or all effects. Browser media volume is capped at 1, so gains above 1 can sound quieter in preview than in the render.
+- Playwright uses mocked API responses and does not exercise a full browser against the live API. API version conflict behavior and worker export are independently integration-tested. One audio track is supported by the renderer; the editor reports that constraint rather than pretending to add another track.
 - Non-zero visual rotation and more than one audio track return explicit unsupported errors. Multiple simultaneous visual overlays are supported, but transitions between video tracks are not introduced by this phase.
 - Text wrapping uses Pillow/FreeType metrics without RAQM on this host; shaping itself is performed by FFmpeg/HarfBuzz. Complex scripts are visually checked here, but exhaustive font/line-wrap QA across all user content is not available.
 - FFmpeg must be installed locally with libx264, AAC, drawtext, FreeType and HarfBuzz. Setup detects missing font packages; the renderer rejects a build without HarfBuzz shaping.
@@ -172,4 +216,4 @@ Phase 04 Windows verification, 2026-11-26:
 
 ## Next steps
 
-- Stop at the Phase 04 boundary. Do not begin Phase 05 until requested.
+- Stop at the Phase 05 boundary. Do not begin Phase 06 until requested.

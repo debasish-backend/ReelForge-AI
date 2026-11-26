@@ -1,37 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { io } from "socket.io-client";
 import type { HealthResponse } from "@reelforge/shared-types";
+import type { EditorManifest } from "./editor-model";
+import { VisualEditor } from "./VisualEditor";
 
 const API_ORIGIN = "http://127.0.0.1:3000";
 const API_BASE = `${API_ORIGIN}/api/v1`;
 
 type Page<T> = { items: T[]; total: number; page: number; pageSize: number };
-type ManifestTrack = {
-  id: string;
-  type: string;
-  assetId?: string;
-  fontAssetId?: string;
-  [key: string]: unknown;
-};
-type Manifest = {
-  schemaVersion: 1;
-  projectId: string;
-  composition: {
-    width: number;
-    height: number;
-    fps: number;
-    durationFrames: number;
-  };
-  tracks: ManifestTrack[];
-  export: {
-    format: "mp4";
-    videoCodec: "libx264";
-    pixelFormat: "yuv420p";
-    faststart: true;
-  };
-};
+type Manifest = EditorManifest;
 type ProjectVersion = {
   id: string;
   projectId: string;
@@ -684,57 +663,48 @@ function ProjectScreen({
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState("");
-  const [notice, setNotice] = useState("");
-  const [page, setPage] = useState(1);
+  const [assetPage, setAssetPage] = useState(1);
   const project = useQuery({
     queryKey: ["project", projectId],
-    queryFn: () => api<Project>(`/projects/${projectId}`),
+    queryFn: () => api<Project>("/projects/" + projectId),
   });
   const assets = useQuery({
-    queryKey: ["assets", page, "project"],
-    queryFn: () => api<Page<Asset>>(`/assets?page=${page}&pageSize=12`),
+    queryKey: ["assets", assetPage, "editor"],
+    queryFn: () =>
+      api<Page<Asset>>("/assets?page=" + assetPage + "&pageSize=100"),
   });
   const versions = useQuery({
     queryKey: ["versions", projectId],
     queryFn: () =>
       api<Page<ProjectVersion>>(
-        `/projects/${projectId}/versions?page=1&pageSize=8`,
+        "/projects/" + projectId + "/versions?page=1&pageSize=50",
       ),
   });
   const saveName = useMutation({
     mutationFn: (nextName: string) =>
-      api<Project>(`/projects/${projectId}`, {
+      api<Project>("/projects/" + projectId, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: nextName }),
       }),
     onSuccess: async (updated) => {
-      await queryClient.setQueryData(["project", projectId], updated);
+      queryClient.setQueryData(["project", projectId], updated);
       await queryClient.invalidateQueries({ queryKey: ["projects"] });
       setEditing(false);
-      setNotice("Project name updated.");
     },
   });
   const saveVersion = useMutation({
-    mutationFn: (manifest: Manifest) =>
+    mutationFn: ({
+      manifest,
+      expectedLatestVersion,
+    }: {
+      manifest: Manifest;
+      expectedLatestVersion: number;
+    }) =>
       api<ProjectVersion>(
-        `/projects/${projectId}/versions`,
-        jsonBody({ manifest }),
+        "/projects/" + projectId + "/versions",
+        jsonBody({ manifest, expectedLatestVersion }),
       ),
-    onSuccess: async (version) => {
-      await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
-      await queryClient.invalidateQueries({
-        queryKey: ["versions", projectId],
-      });
-      setNotice(`Saved project version ${version.version}.`);
-    },
-  });
-  const removeProject = useMutation({
-    mutationFn: () => api(`/projects/${projectId}`, { method: "DELETE" }),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["projects"] });
-      onBack();
-    },
   });
   const queueRender = useMutation({
     mutationFn: (profile: "preview" | "final") => {
@@ -751,62 +721,26 @@ function ProjectScreen({
       onOpenQueue();
     },
   });
-  const currentManifest = project.data?.latestVersion?.manifest;
-  const usedAssets = useMemo(
-    () =>
-      new Set(
-        (currentManifest?.tracks ?? []).flatMap((track) =>
-          [track.assetId, track.fontAssetId].filter((id): id is string =>
-            Boolean(id),
-          ),
-        ),
-      ),
-    [currentManifest],
+  const removeProject = useMutation({
+    mutationFn: () => api("/projects/" + projectId, { method: "DELETE" }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["projects"] });
+      onBack();
+    },
+  });
+  const onSaved = useCallback(
+    (saved: ProjectVersion) => {
+      queryClient.setQueryData<Project>(["project", projectId], (current) =>
+        current
+          ? { ...current, updatedAt: saved.createdAt, latestVersion: saved }
+          : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["versions", projectId] });
+    },
+    [projectId, queryClient],
   );
-
-  const addAsset = (asset: Asset) => {
-    if (!currentManifest) return;
-    if (usedAssets.has(asset.id)) {
-      setNotice(`${asset.displayName} is already in this version.`);
-      return;
-    }
-    const durationFrames = currentManifest.composition.durationFrames;
-    const common = {
-      id: crypto.randomUUID(),
-      zIndex: currentManifest.tracks.length,
-      startFrame: 0,
-      durationFrames,
-    };
-    let track: ManifestTrack;
-    if (asset.kind === "audio") {
-      track = {
-        ...common,
-        type: "audio",
-        assetId: asset.id,
-        sourceStartFrame: 0,
-        gain: 1,
-        fadeInFrames: 0,
-        fadeOutFrames: 0,
-      };
-    } else {
-      track = {
-        ...common,
-        type: asset.kind,
-        assetId: asset.id,
-        sourceStartFrame: 0,
-        fit: "cover",
-        transform: { x: 0, y: 0, scale: 1, rotation: 0 },
-        effects: [],
-      };
-    }
-    saveVersion.mutate({
-      ...currentManifest,
-      tracks: [...currentManifest.tracks, track],
-    });
-  };
-
   if (project.isLoading)
-    return <section className="page-state">Loading project…</section>;
+    return <section className="page-state">Loading project?</section>;
   if (project.error || !project.data)
     return (
       <section className="page-state">
@@ -819,13 +753,22 @@ function ProjectScreen({
       </section>
     );
   const current = project.data;
-
+  const latest = current.latestVersion;
+  if (!latest)
+    return (
+      <section className="page-state">
+        <p>This project has no saved composition.</p>
+        <button className="secondary" onClick={onBack}>
+          Back to library
+        </button>
+      </section>
+    );
   return (
-    <section className="project-screen">
-      <div className="project-heading">
+    <section className="project-screen project-editor-screen">
+      <div className="editor-project-head">
         <div>
           <button className="back-link" onClick={onBack}>
-            ← All projects
+            ? All projects
           </button>
           {editing ? (
             <form
@@ -855,26 +798,13 @@ function ProjectScreen({
           ) : (
             <h1>{current.name}</h1>
           )}
-          <p>
-            Vertical video · Version {current.latestVersion?.version ?? 1} ·
-            Saved on this device
-          </p>
         </div>
-        <div className="project-heading-actions">
-          <button
-            className="secondary"
-            onClick={() => queueRender.mutate("preview")}
-            disabled={queueRender.isPending}
-          >
-            Queue preview
-          </button>
-          <button
-            className="primary"
-            onClick={() => queueRender.mutate("final")}
-            disabled={queueRender.isPending}
-          >
-            Queue final export
-          </button>
+        <div className="editor-head-actions">
+          {versions.data && (
+            <span className="version-pill">
+              Version {latest.version} ? {versions.data.total} saved
+            </span>
+          )}
           {!editing && (
             <button
               className="secondary"
@@ -889,7 +819,11 @@ function ProjectScreen({
           <button
             className="icon-action"
             onClick={() => {
-              if (window.confirm(`Delete “${current.name}” and its snapshots?`))
+              if (
+                window.confirm(
+                  "Delete ?" + current.name + "? and its snapshots?",
+                )
+              )
                 removeProject.mutate();
             }}
           >
@@ -897,14 +831,9 @@ function ProjectScreen({
           </button>
         </div>
       </div>
-      {notice && (
-        <p className="notice" role="status">
-          {notice}
-        </p>
-      )}
-      {saveVersion.error && (
+      {saveName.error && (
         <p className="form-error" role="alert">
-          {saveVersion.error.message}
+          {saveName.error.message}
         </p>
       )}
       {removeProject.error && (
@@ -917,132 +846,29 @@ function ProjectScreen({
           {queueRender.error.message}
         </p>
       )}
-
-      <div className="project-workspace">
-        <div className="project-main-column">
-          <section className="project-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Current version</h2>
-                <p>Each save creates an immutable snapshot.</p>
-              </div>
-              <span className="version-pill">
-                V{current.latestVersion?.version ?? 1}
-              </span>
-            </div>
-            {current.latestVersion?.manifest.tracks.length ? (
-              <div className="project-track-list">
-                {current.latestVersion.manifest.tracks.map((track) => {
-                  const asset = assets.data?.items.find(
-                    (item) => item.id === track.assetId,
-                  );
-                  return (
-                    <div className="track-row" key={track.id}>
-                      <span className={`track-dot track-${track.type}`} />
-                      <div>
-                        <strong>
-                          {track.type === "text"
-                            ? String(track.content ?? "Text")
-                            : (asset?.displayName ?? `${track.type} asset`)}
-                        </strong>
-                        <small>
-                          {track.type} ·{" "}
-                          {Math.round(
-                            (track.durationFrames as number) /
-                              current.latestVersion!.manifest.composition.fps,
-                          )}{" "}
-                          sec
-                        </small>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="project-empty">
-                <span className="film-icon">▶</span>
-                <strong>Your first shot goes here.</strong>
-                <span>Add a video or image from your local media library.</span>
-              </div>
-            )}
-          </section>
-
-          <section className="project-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Choose media</h2>
-                <p>Add local assets to this project version.</p>
-              </div>
-            </div>
-            {assets.error ? (
-              <InlineError error={assets.error} />
-            ) : assets.data?.items.filter((asset) => asset.kind !== "font")
-                .length ? (
-              <div className="asset-grid project-asset-grid">
-                {assets.data.items
-                  .filter((asset) => asset.kind !== "font")
-                  .map((asset) => (
-                    <AssetCard
-                      key={asset.id}
-                      asset={asset}
-                      onAdd={() => addAsset(asset)}
-                    />
-                  ))}
-              </div>
-            ) : (
-              <p className="muted">
-                Import video, image, or audio in the library to use it here.
-              </p>
-            )}
-            {assets.data && (
-              <Pagination
-                page={page}
-                pageSize={12}
-                total={assets.data.total}
-                onPage={setPage}
-              />
-            )}
-          </section>
-        </div>
-        <aside className="project-side-column">
-          <section className="project-panel version-panel">
-            <div className="panel-heading">
-              <div>
-                <h2>Version history</h2>
-                <p>Saved project snapshots</p>
-              </div>
-            </div>
-            {versions.data?.items.map((version) => (
-              <div className="version-row" key={version.id}>
-                <strong>Version {version.version}</strong>
-                <small>{new Date(version.createdAt).toLocaleString()}</small>
-                <span>{version.manifest.tracks.length} tracks</span>
-              </div>
-            ))}
-            {versions.error && <InlineError error={versions.error} />}
-          </section>
-          <section className="project-panel project-info">
-            <h2>Project details</h2>
-            <dl>
-              <dt>Canvas</dt>
-              <dd>360 × 640 preview</dd>
-              <dt>Frame rate</dt>
-              <dd>
-                {current.latestVersion?.manifest.composition.fps ?? 30} fps
-              </dd>
-              <dt>Length</dt>
-              <dd>
-                {(
-                  (current.latestVersion?.manifest.composition.durationFrames ??
-                    450) /
-                  (current.latestVersion?.manifest.composition.fps ?? 30)
-                ).toFixed(0)}{" "}
-                seconds
-              </dd>
-            </dl>
-          </section>
-        </aside>
-      </div>
+      {assets.error ? (
+        <InlineError error={assets.error} />
+      ) : (
+        <VisualEditor
+          key={projectId}
+          projectId={projectId}
+          version={latest}
+          assets={assets.data?.items ?? []}
+          saveVersion={(manifest, expectedLatestVersion) =>
+            saveVersion.mutateAsync({ manifest, expectedLatestVersion })
+          }
+          onSaved={onSaved}
+          onQueue={(profile) => queueRender.mutate(profile)}
+        />
+      )}
+      {assets.data && (
+        <Pagination
+          page={assetPage}
+          pageSize={100}
+          total={assets.data.total}
+          onPage={setAssetPage}
+        />
+      )}
     </section>
   );
 }
