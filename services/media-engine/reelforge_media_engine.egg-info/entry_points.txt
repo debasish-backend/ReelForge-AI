@@ -1,0 +1,2 @@
+[console_scripts]
+reelforge-worker = reelforge_worker.cli:main

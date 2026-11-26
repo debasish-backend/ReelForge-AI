@@ -1,0 +1,24 @@
+{
+  "name": "reelforge-ai",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.26.0",
+  "scripts": {
+    "dev": "corepack pnpm --parallel --filter @reelforge/web --filter @reelforge/api dev",
+    "build": "corepack pnpm -r build",
+    "typecheck": "corepack pnpm -r typecheck",
+    "lint": "corepack pnpm -r lint",
+    "test": "corepack pnpm -r test",
+    "db:deploy": "corepack pnpm --filter @reelforge/api db:deploy",
+    "db:generate": "corepack pnpm --filter @reelforge/api db:generate"
+  },
+  "devDependencies": {
+    "@fontsource/noto-sans": "5.3.0",
+    "@fontsource/noto-sans-devanagari": "5.3.0",
+    "@fontsource/noto-sans-oriya": "5.3.0",
+    "@typescript-eslint/parser": "8.74.0",
+    "eslint": "10.15.0",
+    "prettier": "3.5.3",
+    "typescript": "5.8.3"
+  }
+}

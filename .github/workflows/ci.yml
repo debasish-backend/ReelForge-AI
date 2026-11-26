@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  foundation:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.26.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v5
+      - run: pnpm install --frozen-lockfile
+      - run: uv sync --locked --directory services/media-engine
+      - run: uv run --directory services/media-engine python -m reelforge_worker.font_setup
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: uv run --directory services/media-engine ruff check .
+      - run: uv run --directory services/media-engine pytest -q

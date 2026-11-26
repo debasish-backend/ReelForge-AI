@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "projectId": "018f7f5a-3b2c-7abc-8def-0123456789ab",
+  "composition": { "width": 360, "height": 640, "fps": 30, "durationFrames": 450 },
+  "tracks": [
+    {
+      "id": "018f7f5a-3b2c-7abc-8def-1123456789ab",
+      "type": "text",
+      "zIndex": 1,
+      "startFrame": 0,
+      "durationFrames": 450,
+      "content": "नमस्ते / Hello",
+      "fontAssetId": null,
+      "fontSize": 48,
+      "color": "#ffffff",
+      "alignment": "center",
+      "position": { "x": 0.5, "y": 0.42 },
+      "maxWidth": 0.84,
+      "animation": "none"
+    }
+  ],
+  "export": { "format": "mp4", "videoCodec": "libx264", "pixelFormat": "yuv420p", "faststart": true }
+}

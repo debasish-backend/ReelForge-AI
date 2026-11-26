@@ -1,0 +1,338 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+
+const { socketOn, socketDisconnect } = vi.hoisted(() => ({
+  socketOn: vi.fn(),
+  socketDisconnect: vi.fn(),
+}));
+vi.mock("socket.io-client", () => ({
+  io: () => ({ on: socketOn, disconnect: socketDisconnect }),
+}));
+
+const projectId = "018f7f5a-3b2c-7abc-8def-0123456789ab";
+const assetId = "018f7f5a-3b2c-7abc-8def-1123456789ab";
+const emptyManifest = {
+  schemaVersion: 1 as const,
+  projectId,
+  composition: { width: 360, height: 640, fps: 30, durationFrames: 450 },
+  tracks: [],
+  export: {
+    format: "mp4" as const,
+    videoCodec: "libx264" as const,
+    pixelFormat: "yuv420p" as const,
+    faststart: true as const,
+  },
+};
+const project = {
+  id: projectId,
+  name: "Kitchen story",
+  createdAt: "2026-11-26T10:00:00.000Z",
+  updatedAt: "2026-11-26T10:00:00.000Z",
+  latestVersion: {
+    id: "version-1",
+    projectId,
+    version: 1,
+    manifest: emptyManifest,
+    createdAt: "2026-11-26T10:00:00.000Z",
+  },
+};
+const asset = {
+  id: assetId,
+  originalName: "sample.mp4",
+  displayName: "sample.mp4",
+  kind: "video" as const,
+  mimeType: "video/mp4",
+  sizeBytes: 1024,
+  checksum: "d".repeat(64),
+  metadata: { durationSeconds: 2, streams: [{ width: 160, height: 284 }] },
+  license: "Synthetic CC0",
+  source: "Generated test video",
+  thumbnailUrl: `/api/v1/assets/${assetId}/thumbnail`,
+  contentUrl: `/api/v1/assets/${assetId}/content`,
+  createdAt: "2026-11-26T10:00:00.000Z",
+};
+
+function renderApp() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>,
+  );
+}
+
+describe("ReelForge library and projects", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    window.history.pushState({}, "", "/");
+    socketOn.mockReset();
+    socketDisconnect.mockReset();
+  });
+
+  it("shows an empty local-first project library", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          status: "ok",
+          service: "api",
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 24,
+        }),
+      })),
+    );
+    renderApp();
+
+    expect(screen.getByText("LOCAL STUDIO")).toBeTruthy();
+    expect(screen.getByText("Recent projects")).toBeTruthy();
+    expect(
+      await screen.findByText("Your next story starts here."),
+    ).toBeTruthy();
+    expect(screen.getByText("Media library")).toBeTruthy();
+  });
+
+  it("creates a project and exposes a seekable video preview in the project screen", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        calls.push({
+          url: url.toString(),
+          method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        let body: unknown = {};
+        if (url.pathname.endsWith("/health"))
+          body = { status: "ok", service: "api" };
+        else if (url.pathname.endsWith("/projects") && method === "GET")
+          body = { items: [], total: 0, page: 1, pageSize: 24 };
+        else if (url.pathname.endsWith("/assets"))
+          body = { items: [asset], total: 1, page: 1, pageSize: 12 };
+        else if (url.pathname.endsWith("/projects") && method === "POST")
+          body = project;
+        else if (url.pathname === `/api/v1/projects/${projectId}`)
+          body = project;
+        else if (
+          url.pathname === `/api/v1/projects/${projectId}/versions` &&
+          method === "GET"
+        )
+          body = {
+            items: [project.latestVersion],
+            total: 1,
+            page: 1,
+            pageSize: 8,
+          };
+        else if (
+          url.pathname === `/api/v1/projects/${projectId}/versions` &&
+          method === "POST"
+        ) {
+          const sent = JSON.parse(String(init?.body)) as {
+            manifest: typeof emptyManifest;
+          };
+          body = {
+            id: "version-2",
+            projectId,
+            version: 2,
+            manifest: sent.manifest,
+            createdAt: "2026-11-26T10:01:00.000Z",
+          };
+        } else if (url.pathname === "/api/v1/render-jobs" && method === "POST")
+          body = {
+            id: "018f7f5a-3b2c-7abc-8def-555555555555",
+            projectName: "Kitchen story",
+            versionNumber: 1,
+            profile: "preview",
+            status: "QUEUED",
+            progress: 0,
+            sequence: 0,
+            attemptCount: 0,
+            cancelRequested: false,
+            createdAt: "2026-11-26T10:02:00.000Z",
+            attempts: [],
+            export: null,
+          };
+        else if (url.pathname === "/api/v1/render-jobs")
+          body = { items: [], total: 0, page: 1, pageSize: 50 };
+        return { ok: true, status: 200, json: async () => body };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    renderApp();
+
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    const nameInput = await screen.findByLabelText("Project name");
+    fireEvent.change(nameInput, { target: { value: "Kitchen story" } });
+    fireEvent.submit(nameInput.closest("form")!);
+
+    expect(
+      await screen.findByRole("heading", { name: "Kitchen story" }),
+    ).toBeTruthy();
+    const videos = await screen.findAllByLabelText("Preview sample.mp4");
+    const video = videos[0] as HTMLVideoElement;
+    expect(video.controls).toBe(true);
+    expect(video.preload).toBe("none");
+    expect(video.src).toBe(
+      `http://127.0.0.1:3000/api/v1/assets/${assetId}/content`,
+    );
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Add to project" })[0],
+    );
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.url.endsWith(`/projects/${projectId}/versions`),
+        ),
+      ).toBe(true),
+    );
+    const savedVersion = calls.find(
+      (call) =>
+        call.method === "POST" &&
+        call.url.endsWith(`/projects/${projectId}/versions`),
+    );
+    expect(
+      JSON.parse(savedVersion?.body ?? "{}").manifest.tracks[0].assetId,
+    ).toBe(assetId);
+    fireEvent.click(screen.getByRole("button", { name: "Queue preview" }));
+    expect(
+      await screen.findByRole("heading", { name: "Render queue" }),
+    ).toBeTruthy();
+    const queuedCall = calls.find(
+      (call) =>
+        call.method === "POST" &&
+        new URL(call.url).pathname === "/api/v1/render-jobs",
+    );
+    expect(JSON.parse(queuedCall?.body ?? "{}")).toMatchObject({
+      projectVersionId: "version-1",
+      profile: "preview",
+    });
+  });
+
+  it("shows persisted queue progress, retries failures, and links verified exports", async () => {
+    window.history.pushState({}, "", "/renders");
+    const completed = {
+      id: "018f7f5a-3b2c-7abc-8def-222222222222",
+      projectVersionId: "version-1",
+      projectName: "Finished story",
+      versionNumber: 2,
+      profile: "preview",
+      status: "COMPLETED",
+      progress: 1,
+      sequence: 8,
+      attemptCount: 1,
+      cancelRequested: false,
+      createdAt: "2026-11-26T10:00:00.000Z",
+      startedAt: "2026-11-26T10:00:01.000Z",
+      completedAt: "2026-11-26T10:00:04.000Z",
+      error: null,
+      attempts: [],
+      export: {
+        id: "018f7f5a-3b2c-7abc-8def-333333333333",
+        checksum: "e".repeat(64),
+        sizeBytes: 2048,
+        createdAt: "2026-11-26T10:00:04.000Z",
+        downloadUrl:
+          "/api/v1/render-jobs/018f7f5a-3b2c-7abc-8def-222222222222/export",
+        metadata: { width: 360, height: 640, fps: 30, durationSeconds: 15 },
+      },
+    };
+    let failed: Record<string, unknown> = {
+      id: "018f7f5a-3b2c-7abc-8def-444444444444",
+      projectVersionId: "version-1",
+      projectName: "Retry story",
+      versionNumber: 1,
+      profile: "final",
+      status: "FAILED",
+      progress: 0.35,
+      sequence: 4,
+      attemptCount: 1,
+      cancelRequested: false,
+      createdAt: "2026-11-26T10:00:00.000Z",
+      startedAt: "2026-11-26T10:00:01.000Z",
+      completedAt: "2026-11-26T10:00:03.000Z",
+      error: { code: "FONT_MISSING", message: "Font asset is unavailable" },
+      attempts: [],
+      export: null,
+    };
+    const calls: Array<{ path: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        calls.push({ path: url.pathname, method });
+        if (url.pathname.endsWith("/health"))
+          return {
+            ok: true,
+            json: async () => ({ status: "ok", service: "api" }),
+          };
+        if (url.pathname === "/api/v1/render-jobs" && method === "GET")
+          return {
+            ok: true,
+            json: async () => ({
+              items: [completed, failed],
+              total: 2,
+              page: 1,
+              pageSize: 50,
+            }),
+          };
+        if (url.pathname.endsWith("/retry") && method === "POST") {
+          failed = { ...failed, status: "QUEUED", progress: 0, error: null };
+          return { ok: true, json: async () => failed };
+        }
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+    renderApp();
+
+    expect(
+      await screen.findByRole("heading", { name: "Render queue" }),
+    ).toBeTruthy();
+    expect(await screen.findByText("Finished story")).toBeTruthy();
+    const download = screen.getByRole("link", { name: /Download MP4/ });
+    expect(download.getAttribute("href")).toBe(
+      "http://127.0.0.1:3000/api/v1/render-jobs/018f7f5a-3b2c-7abc-8def-222222222222/export",
+    );
+    expect(
+      (screen.getByLabelText("Progress Finished story") as HTMLProgressElement)
+        .value,
+    ).toBe(1);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Retry render" }),
+    );
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) => call.method === "POST" && call.path.endsWith("/retry"),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText("QUEUED")).toBeTruthy());
+    expect(socketOn).toHaveBeenCalledWith(
+      "render.progress",
+      expect.any(Function),
+    );
+    expect(socketOn).toHaveBeenCalledWith(
+      "render.status",
+      expect.any(Function),
+    );
+  });
+});

@@ -1,0 +1,74 @@
+# ReelForge AI
+
+Local-first faceless short-form video studio. The foundation, core renderer, persistent projects and media library are implemented.
+
+## Prerequisites
+
+- Windows 11, Git, Node.js 24 LTS, pnpm 10, Python 3.12 and uv
+- FFmpeg and ffprobe available on `PATH` (FFmpeg must include libx264, AAC, drawtext, FreeType and HarfBuzz)
+- Internet access for first dependency installation only
+
+No Docker, GPU, Redis or paid service is required. Services bind to `127.0.0.1`.
+
+## Setup and launch (PowerShell)
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+Open http://127.0.0.1:5173. Stop services with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop.ps1`. Runtime files, local token and SQLite database are kept under the ignored `storage/` folder; `.env` is local and ignored.
+
+Default ports: web 5173, API 3000, worker 8001. Health endpoints: `/api/v1/health` and `/health` respectively.
+
+## Development and verification
+
+```powershell
+corepack pnpm dev
+corepack pnpm build
+corepack pnpm typecheck
+corepack pnpm lint
+corepack pnpm test
+uv run --directory services/media-engine uvicorn reelforge_worker.main:app --host 127.0.0.1 --port 8001
+uv run --directory services/media-engine pytest -q
+uv run --directory services/media-engine ruff check .
+```
+
+`pnpm dev` starts the web and API development servers. The PowerShell start script launches all three services together.
+
+The canonical v1 manifest is `packages/render-schema/manifest.schema.json`; Python worker validation uses strict Pydantic models. The sample fixture is `templates/sample-manifest.json`.
+
+## Phase 02 rendering
+
+Setup installs pinned Fontsource Noto Sans Latin, Devanagari and Odia subsets and merges them into an ignored local TTF under `storage/fonts/`, preserving each OFL license alongside it. Text is rasterized into transparent layers with FFmpeg drawtext and HarfBuzz shaping. Pillow measures and wraps lines; the worker checks glyph coverage and fails clearly when a font or shaping-capable FFmpeg build is unavailable.
+
+The worker accepts a `RenderRequest` containing a v1 manifest, a `preview` or `final` profile, and an immutable `resolvedAssets` map keyed by asset UUID. Each resolved reference has a storage-relative path and SHA-256 checksum. Visual/audio inputs must live under `storage/assets/`; font inputs must live under `storage/fonts/`. Absolute paths and traversal are rejected. Without visual tracks, a generated `testsrc2` background is used. Preview output is 360x640; final output is 1080x1920. Both preserve manifest frame rate and frame count.
+
+Authenticated loopback endpoints are `POST /internal/render`, `GET /internal/render/{jobId}` and `POST /internal/render/{jobId}/cancel`. HTTP and CLI requests are capped at 2 MiB. The worker runs one render at a time, records atomic status snapshots under `storage/jobs/`, and writes validated H.264/yuv420p MP4s under `storage/exports/`. The standalone CLI reads the same JSON request from stdin and derives its output path from a UUID:
+
+```powershell
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+Get-Content -Raw -Encoding UTF8 .\render-request.json | uv run --directory services/media-engine reelforge-worker render --job-id 018f7f5a-3b2c-7abc-8def-0123456789ab
+```
+
+Node/API dispatch and editor UI are not wired to this worker route in Phase 02; this phase implements the worker contract and rendering pipeline.
+
+## Projects and media library (Phase 03)
+
+The web app opens a persistent library at `/` and project workspaces at `/projects/<project-id>`. Projects can be created, searched, renamed and reopened. Adding compatible media to a project creates an immutable manifest snapshot; snapshots retain their referenced assets and appear in version history.
+
+Import video, image, audio and font files from the library. The API streams bounded uploads into controlled local storage, checks file content, records SHA-256 and media metadata, creates thumbnails, and stores optional license/source details. Duplicate content is deduplicated. Video and audio playback use browser-native controls; asset content responses support HTTP byte ranges for seeking. Assets referenced by a project version cannot be deleted until that project is deleted.
+
+The local API routes are under `/api/v1`: project list/create/get/update/delete and version routes use `/projects`; asset list/import/get/update/delete and content/thumbnail routes use `/assets`. The import endpoint accepts raw `application/octet-stream` bodies with `kind`, `name`, and optional `license`/`source` query parameters. The UI handles this request format. Pagination is available on project, asset and version lists.
+
+Phase 03 does not yet dispatch a saved project version to the rendering worker. That project-to-render integration is outside this phase.
+
+## Render queue (Phase 04)
+
+From a project, choose **Queue preview** or **Queue final export**. The API captures the selected immutable project version, verifies each local asset path and size, and stores its checksum and relative path with a durable SQLite queue record. One local worker slot claims jobs transactionally; a queued job waits until that slot is free. Progress and status are stored in SQLite, polled by the UI, and broadcast as Socket.IO `render.progress` and `render.status` events. Polling remains the fallback and REST remains the source of truth.
+
+The queue screen at `/renders` shows status, progress, attempts and errors. It supports queued/active cancellation, explicit retry after failure, and verified MP4 downloads. A completed export is recorded only after the worker reports completion and the API verifies the attempt-derived output path, codec, pixel format, dimensions, duration, audio stream and checksum. Downloads support byte ranges.
+
+Queue API routes under `/api/v1/render-jobs` are `GET` (paginated list), `POST` (queue a project version), `GET /:jobId`, `POST /:jobId/cancel`, `POST /:jobId/retry`, and `GET /:jobId/export`. Retries create a new UUID attempt; the worker accepts the attempt UUID as an idempotency key. API restart reconciles active jobs with the worker and does not start a second attempt when a worker status is still available. Interrupted worker jobs are marked failed by worker recovery and can be retried explicitly.
+
+The queue allows one active render. The default timeout is 16 minutes (`RENDER_TIMEOUT_MS` can be set between 1 minute and 3 hours); FFmpeg worker execution keeps its own 15-minute bound. Both API and worker continue to bind only to loopback.

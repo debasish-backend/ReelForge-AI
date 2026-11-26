@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "projectId": "not-a-uuid",
+  "composition": { "width": 8000, "height": 640, "fps": 27, "durationFrames": 99999 },
+  "tracks": [],
+  "export": { "format": "webm", "videoCodec": "unknown", "pixelFormat": "rgb24", "faststart": true },
+  "ignoredField": true
+}

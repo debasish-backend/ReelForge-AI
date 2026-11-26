@@ -1,0 +1,17 @@
+# Phase 07 — Music and optional narration
+
+## Objective
+Music and optional narration for ReelForge AI.
+
+## Implementation requirements
+Implement audio import, waveform/proxy generation, trim, loop, gain, fades, mixing, ducking and clipping prevention. Add optional Piper-compatible local TTS provider with voice discovery, license metadata and language capability checks; no mandatory voice. Add script-based subtitle timing and editable captions; export SRT optionally.
+
+## Acceptance criteria
+Silent reel, music-only reel and mixed fixture render correctly; audio duration and peak validated; unavailable voice shows clear error; subtitle timing matches manifest.
+
+## Verification procedure
+Run targeted unit and integration tests plus affected workspace build/typecheck. Add regression tests for each new behavior. Use temporary test databases and generated media; never modify real user projects. Capture actual command output summary in docs/STATUS.md.
+
+## Codex execution contract
+Read `AGENTS.md`, `ARCHITECTURE.md`, and `docs/STATUS.md` (if present) before editing. Inspect the repository and preserve working code. Implement this phase, not merely a plan. Do not implement later phases prematurely. Use real implementations, not fake success responses. If a dependency or external credential is unavailable, implement a usable offline path and explicitly record the blocker. Never invent test results. Run relevant tests, type checks and builds; record exact commands and outcomes. Update `docs/STATUS.md` with completed items, changed files, decisions, known limitations and next steps. Do not commit secrets, downloaded media or generated binaries. Do not perform destructive operations or push remotely without permission. Stop after this phase and report acceptance criteria individually.
+
