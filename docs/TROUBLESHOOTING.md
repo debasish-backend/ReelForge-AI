@@ -13,11 +13,11 @@
 - Check that ports from `.env` (`WEB_PORT`, `API_PORT`, `WORKER_PORT`) are available. ReelForge binds all services to `127.0.0.1`; setup rejects a non-loopback host.
 - If a port is occupied, stop the application that owns it or choose three free ports in `.env` and restart. The launcher builds the web app with the matching API origin and configures API CORS for the selected local web port.
 - If a PID file refers to an older launcher or cannot be verified, the launcher leaves the process untouched. Check Task Manager and stop only the ReelForge process you identify; then remove the stale PID file under ReelForge's `pids` folder and retry.
-- Use **Diagnostics** when the app is running. Its worker and encoder status helps distinguish a stopped worker from a missing FFmpeg encoder.
+- Use **Diagnostics** when the app is running. Its worker and encoder status helps distinguish a stopped worker from a missing FFmpeg encoder. If you expect NVIDIA acceleration, check that NVIDIA NVENC reports ready and selected; otherwise, install a compatible NVIDIA driver and FFmpeg build, or let the app continue with its detected fallback.
 
 ## Rendering errors
 
-- FFmpeg must include `libx264`, AAC, `drawtext`, FreeType and HarfBuzz. `h264_qsv` is optional; if its smoke test fails, the worker uses `libx264`.
+- FFmpeg must include `libx264`, AAC, `drawtext`, FreeType and HarfBuzz. NVIDIA encoding is optional and needs FFmpeg's `h264_nvenc` plus a working NVIDIA driver; Intel `h264_qsv` is also optional. Diagnostics smoke-tests each encoder and reports the selected option. ReelForge tries NVENC, then Quick Sync, then CPU `libx264`; it retries the next tested encoder if a hardware render fails.
 - Check free space on the volume containing `STORAGE_ROOT`. Upload, proxy and render tasks preserve a free-space reserve and return a disk-space error when it would be exceeded.
 - A corrupt or unsupported file fails probing during import. Re-encode it to a supported video/audio/image format rather than renaming its extension.
 - Missing glyph errors mean the selected font lacks one or more characters. Use the included Noto Sans bundle or import a licensed font with Hindi, Odia or Latin coverage.
@@ -38,4 +38,4 @@
 
 ## Still blocked?
 
-Capture the exact command and error text, app version, Windows version, and relevant redacted service log. Do not send `.env`, backup archives, personal media or provider keys. Check [Diagnostics](../README.md#performance-and-reliability-phase-11) and [the release checklist](RELEASE-CHECKLIST.md) before repeating an operation that replaces data.
+Capture the exact command and error text, app version, Windows version, and relevant redacted service log. Do not send `.env`, backup archives, personal media or provider keys. Check [Diagnostics in the user manual](USER-MANUAL.md#backups-and-recovery) and [the release checklist](RELEASE-CHECKLIST.md) before repeating an operation that replaces data.

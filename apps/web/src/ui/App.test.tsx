@@ -277,9 +277,10 @@ describe("ReelForge library and projects", () => {
                   textShapingReady: true,
                   ffmpeg: {
                     version: "FFmpeg smoke fixture",
-                    selected: "h264_qsv",
+                    selected: "h264_nvenc",
                     fallbackReason: null,
                     encoders: {
+                      h264_nvenc: { listed: true, smokeTest: true },
                       h264_qsv: { listed: true, smokeTest: true },
                       libx264: { listed: true, smokeTest: true },
                     },
@@ -296,7 +297,8 @@ describe("ReelForge library and projects", () => {
     expect(
       await screen.findByRole("heading", { name: "Diagnostics" }),
     ).toBeTruthy();
-    expect(await screen.findByText("h264_qsv")).toBeTruthy();
+    expect(await screen.findByText("h264_nvenc")).toBeTruthy();
+    expect(screen.getByText("NVIDIA NVENC: ready")).toBeTruthy();
     expect(screen.getByText("CPU libx264: ready")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Run safe cleanup" }));
     expect(

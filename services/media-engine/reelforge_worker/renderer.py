@@ -25,6 +25,7 @@ from .models import AudioTrack, RenderManifest, RenderRequest, TextTrack, Visual
 from .paths import AssetError, storage_root, verify_asset
 from .reliability import (
     choose_encoder,
+    encoder_output_options,
     expected_free_bytes,
     log_event,
     resource_sampler,
@@ -372,6 +373,9 @@ def render(
     request: RenderRequest,
     progress: Progress,
     cancelled: threading.Event,
+    *,
+    excluded_encoders: tuple[str, ...] = (),
+    _render_started: float | None = None,
 ) -> dict[str, object]:
     _check_manifest(request.manifest)
     width, height, fps, frames = _target_dimensions(request)
@@ -388,7 +392,7 @@ def render(
             f"only {free_bytes // (1024 * 1024)} MiB is available",
         )
     try:
-        encoder = choose_encoder()
+        encoder = choose_encoder(excluded_encoders)
     except RuntimeError as error:
         raise RenderError("CODEC_MISSING", str(error)) from error
     workdir = root / "temp" / str(job_id)
@@ -398,7 +402,13 @@ def render(
     output = output_dir / f"{job_id}.mp4"
     partial_output = output_dir / f".{job_id}.part.mp4"
     ffmpeg = _which("ffmpeg")
-    render_started = time.monotonic()
+    render_started = _render_started or time.monotonic()
+    last_progress = [0.0]
+
+    def report_progress(state: str, value: float) -> None:
+        last_progress[0] = max(last_progress[0], value)
+        progress(state, last_progress[0])
+
     if encoder.fallback_reason:
         log_event(
             30,
@@ -417,6 +427,7 @@ def render(
         frames=frames,
         encoder=encoder.name,
     )
+    encode_started = False
     try:
         font_bundle = root / "fonts" / "NotoSans-ReelForge.ttf"
         background = request.manifest.composition.backgroundColor
@@ -673,18 +684,7 @@ def render(
             args.extend(["-map", f"[{previous}]"])
         else:
             args.extend(["-map", "0:v"])
-        encoder_args = (
-            ["-preset", "ultrafast", "-crf", "24" if request.profile == "preview" else "20"]
-            if encoder.name == "libx264"
-            else [
-                "-preset",
-                "veryfast",
-                "-global_quality",
-                "28" if request.profile == "preview" else "24",
-                "-look_ahead",
-                "0",
-            ]
-        )
+        encoder_args = encoder_output_options(encoder.name, request.profile)
         args.extend(
             [
                 *output_audio,
@@ -709,8 +709,9 @@ def render(
         )
         if cancelled.is_set():
             raise RenderError("CANCELLED", "Render was cancelled")
-        progress("RENDERING", 0.05)
+        report_progress("RENDERING", 0.05)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        encode_started = True
         process = subprocess.Popen(
             args,
             cwd=workdir,
@@ -773,7 +774,7 @@ def render(
                         fraction = min(0.97, 0.05 + 0.9 * int(line.partition("=")[2]) / frames)
                         if fraction > last:
                             last = fraction
-                            progress("RENDERING", fraction)
+                            report_progress("RENDERING", fraction)
                     except ValueError:
                         pass
         finally:
@@ -788,7 +789,7 @@ def render(
             raise RenderError("FFMPEG_FAILED", diagnostic or "FFmpeg render failed")
         if not partial_output.is_file() or partial_output.stat().st_size < 1024:
             raise RenderError("OUTPUT_MISSING", "FFmpeg completed without producing a valid MP4")
-        progress("VALIDATING", 0.97)
+        report_progress("VALIDATING", 0.97)
         metadata = validate_output(partial_output, width, height, fps, frames, bool(audio_tracks))
         os.replace(partial_output, output)
         render_seconds = round(time.monotonic() - render_started, 3)
@@ -822,6 +823,34 @@ def render(
         log_event(40, "render.failed", job_id=str(job_id), code="ASSET_INVALID")
         raise RenderError("ASSET_INVALID", str(error)) from error
     except RenderError as error:
+        if (
+            encode_started
+            and error.code == "FFMPEG_FAILED"
+            and encoder.name in ("h264_nvenc", "h264_qsv")
+        ):
+            failed_encoders = (*excluded_encoders, encoder.name)
+            try:
+                fallback_encoder = choose_encoder(failed_encoders)
+            except RuntimeError:
+                fallback_encoder = None
+            if fallback_encoder is not None:
+                log_event(
+                    30,
+                    "encoder.runtime_fallback",
+                    failed_encoder=encoder.name,
+                    encoder=fallback_encoder.name,
+                    reason="Hardware encode failed during render",
+                )
+                partial_output.unlink(missing_ok=True)
+                shutil.rmtree(workdir, ignore_errors=True)
+                return render(
+                    job_id,
+                    request,
+                    report_progress,
+                    cancelled,
+                    excluded_encoders=failed_encoders,
+                    _render_started=render_started,
+                )
         log_event(40, "render.failed", job_id=str(job_id), code=error.code)
         raise
     finally:

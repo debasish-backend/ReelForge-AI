@@ -29,10 +29,12 @@ def log_event(level: int, event: str, **fields: object) -> None:
 
 
 def _smoke_encoder(ffmpeg: str, encoder: str) -> tuple[bool, str | None]:
-    """Run a bounded 2-frame encode to prove that an encoder can actually open."""
+    """Run a bounded encode with the production options to verify an encoder."""
     try:
         with tempfile.TemporaryDirectory(prefix="reelforge-encoder-") as temporary:
             output = Path(temporary) / "smoke.mp4"
+            profile = "preview"
+            codec_options = encoder_output_options(encoder, profile)
             result = subprocess.run(
                 [
                     ffmpeg,
@@ -42,15 +44,17 @@ def _smoke_encoder(ffmpeg: str, encoder: str) -> tuple[bool, str | None]:
                     "-f",
                     "lavfi",
                     "-i",
-                    "testsrc2=size=64x64:rate=2",
+                    # NVENC rejects very small frames, so use a small but widely supported size.
+                    "testsrc2=size=256x256:rate=2",
                     "-frames:v",
                     "2",
                     "-pix_fmt",
-                    "nv12" if encoder == "h264_qsv" else "yuv420p",
+                    "yuv420p",
                     "-threads",
                     "1",
                     "-c:v",
                     encoder,
+                    *codec_options,
                     "-f",
                     "mp4",
                     "-y",
@@ -71,6 +75,32 @@ def _smoke_encoder(ffmpeg: str, encoder: str) -> tuple[bool, str | None]:
         return False, type(error).__name__
 
 
+def encoder_output_options(encoder: str, profile: str) -> list[str]:
+    """Return bounded, profile-specific H.264 options for a tested encoder."""
+    preview = profile == "preview"
+    if encoder == "libx264":
+        return ["-preset", "ultrafast", "-crf", "24" if preview else "20"]
+    if encoder == "h264_qsv":
+        return [
+            "-preset",
+            "veryfast",
+            "-global_quality",
+            "28" if preview else "24",
+            "-look_ahead",
+            "0",
+        ]
+    if encoder == "h264_nvenc":
+        return [
+            "-preset",
+            "p4",
+            "-rc",
+            "constqp",
+            "-qp",
+            "28" if preview else "24",
+        ]
+    raise ValueError(f"Unsupported H.264 encoder: {encoder}")
+
+
 @lru_cache(maxsize=1)
 def encoder_capabilities() -> dict[str, object]:
     ffmpeg = shutil.which("ffmpeg")
@@ -79,6 +109,7 @@ def encoder_capabilities() -> dict[str, object]:
             "available": False,
             "version": None,
             "encoders": {
+                "h264_nvenc": {"listed": False, "smokeTest": False},
                 "h264_qsv": {"listed": False, "smokeTest": False},
                 "libx264": {"listed": False, "smokeTest": False},
             },
@@ -107,6 +138,7 @@ def encoder_capabilities() -> dict[str, object]:
             "available": False,
             "version": None,
             "encoders": {
+                "h264_nvenc": {"listed": False, "smokeTest": False},
                 "h264_qsv": {"listed": False, "smokeTest": False},
                 "libx264": {"listed": False, "smokeTest": False},
             },
@@ -116,7 +148,7 @@ def encoder_capabilities() -> dict[str, object]:
     catalog = encoders_result.stdout + encoders_result.stderr
     encoder_values: dict[str, dict[str, object]] = {}
     smoke_errors: dict[str, str] = {}
-    for encoder in ("h264_qsv", "libx264"):
+    for encoder in ("h264_nvenc", "h264_qsv", "libx264"):
         listed = any(
             len(fields := line.split()) >= 2 and fields[1] == encoder
             for line in catalog.splitlines()
@@ -127,19 +159,30 @@ def encoder_capabilities() -> dict[str, object]:
             if reason:
                 smoke_errors[encoder] = reason
         encoder_values[encoder] = {"listed": listed, "smokeTest": smoke}
-    if encoder_values["h264_qsv"]["smokeTest"]:
-        selected = "h264_qsv"
+    if encoder_values["h264_nvenc"]["smokeTest"]:
+        selected = "h264_nvenc"
         fallback_reason = None
+    elif encoder_values["h264_qsv"]["smokeTest"]:
+        selected = "h264_qsv"
+        fallback_reason = (
+            "h264_nvenc is not listed by FFmpeg"
+            if not encoder_values["h264_nvenc"]["listed"]
+            else smoke_errors.get("h264_nvenc", "h264_nvenc smoke test failed")
+        )
     elif encoder_values["libx264"]["smokeTest"]:
         selected = "libx264"
-        fallback_reason = (
-            "h264_qsv is not listed by FFmpeg"
-            if not encoder_values["h264_qsv"]["listed"]
-            else smoke_errors.get("h264_qsv", "h264_qsv smoke test failed")
-        )
+        failures = []
+        for hardware_encoder in ("h264_nvenc", "h264_qsv"):
+            if not encoder_values[hardware_encoder]["listed"]:
+                failures.append(f"{hardware_encoder} is not listed by FFmpeg")
+            else:
+                failures.append(
+                    smoke_errors.get(hardware_encoder, f"{hardware_encoder} smoke test failed")
+                )
+        fallback_reason = "; ".join(failures)
     else:
         selected = None
-        fallback_reason = "Neither h264_qsv nor libx264 passed its smoke test"
+        fallback_reason = "No supported H.264 encoder passed its smoke test"
     version = version_result.stdout.splitlines()[0] if version_result.stdout else None
     return {
         "available": version_result.returncode == 0 and encoders_result.returncode == 0,
@@ -150,18 +193,31 @@ def encoder_capabilities() -> dict[str, object]:
     }
 
 
-def choose_encoder() -> EncoderChoice:
+def choose_encoder(excluded_encoders: tuple[str, ...] = ()) -> EncoderChoice:
     capabilities = encoder_capabilities()
-    selected = capabilities.get("selected")
-    if selected not in ("h264_qsv", "libx264"):
+    encoder_values = capabilities.get("encoders", {})
+    selected = next(
+        (
+            name
+            for name in ("h264_nvenc", "h264_qsv", "libx264")
+            if name not in excluded_encoders
+            and isinstance(encoder_values, dict)
+            and isinstance(encoder_values.get(name), dict)
+            and encoder_values[name].get("smokeTest") is True
+        ),
+        None,
+    )
+    if selected is None and not excluded_encoders:
+        selected = capabilities.get("selected")
+    if selected not in ("h264_nvenc", "h264_qsv", "libx264"):
         raise RuntimeError("No working H.264 encoder is available")
+    reasons = [f"{name} failed during rendering" for name in excluded_encoders]
+    fallback_reason = capabilities.get("fallbackReason")
+    if fallback_reason:
+        reasons.append(str(fallback_reason))
     return EncoderChoice(
         name=str(selected),
-        fallback_reason=(
-            str(capabilities["fallbackReason"])
-            if capabilities.get("fallbackReason") is not None
-            else None
-        ),
+        fallback_reason="; ".join(dict.fromkeys(reasons)) or None,
     )
 
 

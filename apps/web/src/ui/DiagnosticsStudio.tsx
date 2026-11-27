@@ -99,6 +99,7 @@ export function DiagnosticsStudio({ onBack }: { onBack: () => void }) {
 
   const value = diagnostics.data;
   const encoder = value?.worker.ffmpeg;
+  const nvenc = encoder?.encoders.h264_nvenc;
   const qsv = encoder?.encoders.h264_qsv;
   const cpu = encoder?.encoders.libx264;
 
@@ -112,8 +113,9 @@ export function DiagnosticsStudio({ onBack }: { onBack: () => void }) {
           <p className="eyebrow">LOCAL HEALTH & RECOVERY</p>
           <h1 id="diagnostics-title">Diagnostics</h1>
           <p>
-            Check local rendering, storage and backups. No secrets are shown
-            here.
+            Check local rendering, storage and backups. ReelForge automatically
+            selects a tested H.264 encoder; composition filters and text layers
+            run on the CPU. No secrets are shown here.
           </p>
         </div>
         <button
@@ -162,6 +164,14 @@ export function DiagnosticsStudio({ onBack }: { onBack: () => void }) {
             </article>
             <article className="diagnostic-card">
               <span className="diagnostic-kicker">ENCODER CHECKS</span>
+              <p>
+                NVIDIA NVENC:{" "}
+                {nvenc?.listed
+                  ? nvenc.smokeTest
+                    ? "ready"
+                    : "listed, smoke test failed"
+                  : "not available"}
+              </p>
               <p>
                 Quick Sync:{" "}
                 {qsv?.listed

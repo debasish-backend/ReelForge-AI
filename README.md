@@ -14,7 +14,7 @@ Install these tools before setting up the project:
 - **Node.js 24.x** — [nodejs.org/en/download](https://nodejs.org/en/download). Corepack is used to select the pnpm version pinned by this repository.
 - **Python 3.12.x, 64-bit** — [python.org/downloads](https://www.python.org/downloads/). During installation, enable the option to add Python to PATH.
 - **uv** — install using the [official uv instructions](https://docs.astral.sh/uv/getting-started/installation/).
-- **FFmpeg and ffprobe** — install a Windows build from the [FFmpeg download page](https://ffmpeg.org/download.html), then add its bin folder to PATH. The build must include libx264, AAC, drawtext, FreeType and HarfBuzz.
+- **FFmpeg and ffprobe** — install a Windows build from the [FFmpeg download page](https://ffmpeg.org/download.html), then add its bin folder to PATH. The build must include libx264, AAC, drawtext, FreeType and HarfBuzz. NVIDIA GPU acceleration also requires the h264_nvenc encoder in FFmpeg and a working NVIDIA driver; this is optional.
 
 Close and reopen PowerShell after installing tools so PATH changes take effect.
 
@@ -38,7 +38,13 @@ ffmpeg -filters | findstr drawtext
 ffmpeg -encoders | findstr libx264
 ```
 
-If one of these commands is missing or returns no matching FFmpeg feature, install a compatible build before continuing. Hardware encoding is optional; ReelForge uses the CPU encoder when a hardware encoder is unavailable.
+If one of these commands is missing or returns no matching FFmpeg feature, install a compatible build before continuing. Check for NVIDIA NVENC with:
+
+```powershell
+ffmpeg -encoders | findstr h264_nvenc
+```
+
+ReelForge runs a real encoder smoke test and prefers NVIDIA NVENC, then Intel Quick Sync, then the CPU libx264 encoder. A listed encoder is used only if the smoke test passes; if a GPU, driver or FFmpeg build cannot render, the app falls back to the next available encoder. The video composition filters and text layers still run on the CPU; NVENC accelerates H.264 encoding, not every operation in the app.
 
 ### 2. Get the project
 

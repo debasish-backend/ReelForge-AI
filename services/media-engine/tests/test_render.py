@@ -24,6 +24,7 @@ from reelforge_worker.reliability import (
     choose_encoder,
     cleanup_stale_worker_files,
     encoder_capabilities,
+    encoder_output_options,
 )
 from fastapi.testclient import TestClient
 from reelforge_worker.jobs import IdempotencyConflict, JobManager
@@ -67,6 +68,7 @@ def test_render_full_fifteen_second_profiles_with_indic_text(
     assert metadata["codec"] == "h264"
     assert metadata["audioCodec"] is None
     assert metadata["durationSeconds"] == pytest.approx(15, abs=1 / 30)
+    assert result["metrics"]["encoder"] == choose_encoder().name
     assert any(state == "RENDERING" and value > 0.05 for state, value in seen)
 
 
@@ -504,11 +506,69 @@ def test_encoder_diagnostics_smoke_test_real_installed_encoders() -> None:
     encoders = result["encoders"]
     assert isinstance(encoders, dict)
     selected = result["selected"]
-    assert selected in ("h264_qsv", "libx264")
+    assert selected in ("h264_nvenc", "h264_qsv", "libx264")
     assert encoders[selected]["smokeTest"] is True
 
 
-def test_encoder_selection_reports_cpu_fallback_when_qsv_is_unusable(
+def test_encoder_selection_prefers_smoke_tested_nvenc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reliability,
+        "encoder_capabilities",
+        lambda: {
+            "selected": "h264_nvenc",
+            "fallbackReason": None,
+        },
+    )
+    selected = choose_encoder()
+    assert selected.name == "h264_nvenc"
+    assert selected.fallback_reason is None
+
+
+def test_encoder_selection_uses_next_smoke_tested_encoder_after_runtime_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reliability,
+        "encoder_capabilities",
+        lambda: {
+            "selected": "h264_nvenc",
+            "fallbackReason": None,
+            "encoders": {
+                "h264_nvenc": {"listed": True, "smokeTest": True},
+                "h264_qsv": {"listed": True, "smokeTest": True},
+                "libx264": {"listed": True, "smokeTest": True},
+            },
+        },
+    )
+    selected = choose_encoder(("h264_nvenc",))
+    assert selected.name == "h264_qsv"
+    assert selected.fallback_reason == "h264_nvenc failed during rendering"
+    cpu_fallback = choose_encoder(("h264_nvenc", "h264_qsv"))
+    assert cpu_fallback.name == "libx264"
+    assert cpu_fallback.fallback_reason == (
+        "h264_nvenc failed during rendering; h264_qsv failed during rendering"
+    )
+
+
+def test_encoder_selection_falls_back_to_qsv_when_nvenc_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reliability,
+        "encoder_capabilities",
+        lambda: {
+            "selected": "h264_qsv",
+            "fallbackReason": "h264_nvenc smoke test failed",
+        },
+    )
+    selected = choose_encoder()
+    assert selected.name == "h264_qsv"
+    assert selected.fallback_reason == "h264_nvenc smoke test failed"
+
+
+def test_encoder_selection_reports_cpu_fallback_when_hardware_is_unusable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -516,12 +576,76 @@ def test_encoder_selection_reports_cpu_fallback_when_qsv_is_unusable(
         "encoder_capabilities",
         lambda: {
             "selected": "libx264",
-            "fallbackReason": "h264_qsv smoke test failed",
+            "fallbackReason": "h264_nvenc and h264_qsv smoke tests failed",
         },
     )
     selected = choose_encoder()
     assert selected.name == "libx264"
-    assert selected.fallback_reason == "h264_qsv smoke test failed"
+    assert selected.fallback_reason == "h264_nvenc and h264_qsv smoke tests failed"
+
+
+def test_encoder_output_options_match_selected_hardware_encoder() -> None:
+    assert encoder_output_options("h264_nvenc", "preview") == [
+        "-preset",
+        "p4",
+        "-rc",
+        "constqp",
+        "-qp",
+        "28",
+    ]
+    assert encoder_output_options("h264_nvenc", "final")[-1] == "24"
+    assert encoder_output_options("libx264", "final") == [
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "20",
+    ]
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg unavailable"
+)
+def test_render_retries_on_cpu_after_hardware_encode_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    monkeypatch.setattr(
+        reliability,
+        "encoder_capabilities",
+        lambda: {
+            "selected": "h264_nvenc",
+            "fallbackReason": None,
+            "encoders": {
+                "h264_nvenc": {"listed": True, "smokeTest": True},
+                "h264_qsv": {"listed": True, "smokeTest": False},
+                "libx264": {"listed": True, "smokeTest": True},
+            },
+        },
+    )
+    actual_options = renderer.encoder_output_options
+    monkeypatch.setattr(
+        renderer,
+        "encoder_output_options",
+        lambda encoder, profile: (
+            ["-reelforge-intentional-invalid-option"]
+            if encoder == "h264_nvenc"
+            else actual_options(encoder, profile)
+        ),
+    )
+    seen: list[tuple[str, float]] = []
+    result = render(
+        uuid4(),
+        _short_request(),
+        lambda state, value: seen.append((state, value)),
+        threading.Event(),
+    )
+    output = storage / str(result["relativePath"])
+    assert output.is_file()
+    assert validate_output(output, 360, 640, 30, 120, False)["codec"] == "h264"
+    assert result["metrics"]["encoder"] == "libx264"
+    progress_values = [value for state, value in seen if state == "RENDERING"]
+    assert progress_values == sorted(progress_values)
 
 
 def test_missing_ffmpeg_reports_a_stable_error(
