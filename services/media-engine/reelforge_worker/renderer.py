@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import regex
 import shutil
 import subprocess
 import threading
@@ -118,11 +120,11 @@ def _wrap_text(content: str, font_path: Path, size: int, max_width: int) -> list
                     result.append(line)
                 # Split overlong unbroken runs by code point, keeping the output bounded.
                 line = ""
-                for char in word:
-                    candidate = line + char
+                for cluster in regex.findall(r"\X", word):
+                    candidate = line + cluster
                     if line and font.getlength(candidate) > max_width:
                         result.append(line)
-                        line = char
+                        line = cluster
                     else:
                         line = candidate
         if line:
@@ -299,6 +301,45 @@ def validate_output(
         raise RenderError(
             "OUTPUT_INVALID", "Audio was requested but an AAC stream was not produced"
         )
+    if not audio_expected and audio:
+        raise RenderError("OUTPUT_INVALID", "Silent output unexpectedly contains an audio stream")
+    peak_dbfs: float | None = None
+    audio_duration: float | None = None
+    if audio_expected and audio:
+        try:
+            audio_duration = float(audio.get("duration", probe["format"]["duration"]))
+        except (TypeError, ValueError, KeyError):
+            raise RenderError("OUTPUT_INVALID", "Audio duration could not be verified")
+        if abs(audio_duration - expected_duration) > (1 / fps):
+            raise RenderError(
+                "OUTPUT_INVALID", "Audio duration does not match the composition"
+            )
+        measured = subprocess.run(
+            [
+                _which("ffmpeg"),
+                "-hide_banner",
+                "-i",
+                str(path),
+                "-map",
+                "0:a:0",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                os.devnull,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        peak = re.search(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB", measured.stderr)
+        if measured.returncode != 0 or not peak:
+            raise RenderError("OUTPUT_INVALID", "Audio peak could not be measured")
+        peak_dbfs = float(peak.group(1)) if peak.group(1) != "-inf" else float("-inf")
+        if peak_dbfs > 0:
+            raise RenderError("AUDIO_CLIPPING", "Rendered audio exceeds 0 dBFS")
     return {
         "codec": video["codec_name"],
         "pixelFormat": video["pix_fmt"],
@@ -308,6 +349,8 @@ def validate_output(
         "frames": actual_frames,
         "durationSeconds": actual_duration,
         "audioCodec": audio.get("codec_name") if audio else None,
+        "audioDurationSeconds": audio_duration,
+        "audioPeakDbfs": peak_dbfs,
     }
 
 
@@ -337,7 +380,9 @@ def render(
     ffmpeg = _which("ffmpeg")
     try:
         font_bundle = root / "fonts" / "NotoSans-ReelForge.ttf"
-        input_args = ["-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}"]
+        background = request.manifest.composition.backgroundColor
+        source = (f"color=c=0x{background[1:]}:s={width}x{height}:r={fps}" if background else f"testsrc2=size={width}x{height}:rate={fps}")
+        input_args = ["-f", "lavfi", "-i", source]
         filters: list[str] = []
         previous = "0:v"
         sorted_tracks = sorted(request.manifest.tracks, key=lambda item: item.zIndex)
@@ -356,8 +401,6 @@ def render(
         video_tracks = [item for item in sorted_tracks if isinstance(item, VisualTrack)]
         text_tracks = [item for item in sorted_tracks if isinstance(item, TextTrack)]
         audio_tracks = [item for item in sorted_tracks if isinstance(item, AudioTrack)]
-        if len(audio_tracks) > 1:
-            raise RenderError("UNSUPPORTED_AUDIO", "Only one audio track is supported in Phase 02")
         if text_tracks and not text_shaping_ready():
             raise RenderError(
                 "TEXT_SHAPING_UNAVAILABLE",
@@ -390,16 +433,23 @@ def render(
                 )
             scale_mode = "increase" if track.fit == "cover" else "decrease"
             clip = f"v{track_index}"
+            cinematic = {effect.type: effect.amount for effect in track.effects}
+            zoom = cinematic.get("pan-zoom", 0)
+            fade = cinematic.get("fade", 0)
+            vignette = cinematic.get("vignette", 0)
             filters.append(
                 f"[{input_index}:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio={scale_mode},"
                 f"{'crop' if track.fit == 'cover' else 'pad'}={width}:{height}"
                 f"{'' if track.fit == 'cover' else ':(ow-iw)/2:(oh-ih)/2'},"
-                f"scale=iw*{track.transform.scale}:ih*{track.transform.scale},"
+                f"scale=w='iw*{track.transform.scale}*(1+{zoom * 0.18:.4f}*n/{track.durationFrames})':"
+                f"h='ih*{track.transform.scale}*(1+{zoom * 0.18:.4f}*n/{track.durationFrames})':eval=frame,"
                 f"eq=brightness={sum(e.amount for e in track.effects if e.type == 'brightness'):.4f}:"
                 f"contrast={1 + sum(e.amount for e in track.effects if e.type == 'contrast'):.4f}:"
-                f"saturation={1 + sum(e.amount for e in track.effects if e.type == 'saturation'):.4f}[{clip}]"
+                f"saturation={1 + sum(e.amount for e in track.effects if e.type == 'saturation'):.4f}"
+                f"{f',vignette=angle={vignette * 0.6:.4f}' if vignette else ''}"
+                f"{f',format=rgba,fade=t=in:st=0:d={fade * 0.5:.4f}:alpha=1' if fade else ''}[{clip}]"
             )
-            x = f"(W-w)/2+{track.transform.x:.4f}*W"
+            x = f"(W-w)/2+{track.transform.x:.4f}*W+{zoom * 0.06:.4f}*W*t/{track.durationFrames / fps:.6f}"
             y = f"(H-h)/2+{track.transform.y:.4f}*H"
             next_label = f"mix{track_index}"
             start = track.startFrame / fps
@@ -425,49 +475,122 @@ def render(
             _check_font_glyphs(selected_font, track.content)
             local_font = workdir / f"font-{i:02d}{selected_font.suffix.casefold()}"
             shutil.copy2(selected_font, local_font)
-            layer, align_factor, anchor_x, anchor_y = _make_text_layer(
-                track, i, local_font, width, height, fps, workdir
-            )
-            text_layer_args.extend(["-loop", "1", "-framerate", str(fps), "-i", str(layer)])
-            label = f"text{i}"
-            start = track.startFrame / fps
-            end = (track.startFrame + track.durationFrames) / fps
-            filters.append(f"[{input_index}:v]format=rgba,setpts=PTS-STARTPTS[{label}]")
-            if track.animation == "fade-in":
-                filters.append(f"[{label}]fade=t=in:st=0:d=0.25:alpha=1[{label}f]")
-                label += "f"
-            elif track.animation == "pop":
-                filters.append(
-                    f"[{label}]scale=w='iw*(0.8+0.2*min(t/0.18\\,1))':"
-                    f"h='ih*(0.8+0.2*min(t/0.18\\,1))':eval=frame[{label}p]"
+            if track.animation == "word-reveal":
+                units = regex.findall(r"\S+\s*", track.content)
+            elif track.animation == "line-reveal":
+                units = [line + "\n" for line in _wrap_text(track.content, local_font, max(8, round(track.fontSize * height / 640)), min(round(width * track.maxWidth), width - 2 * round(width * 0.08)))]
+            else:
+                units = [track.content]
+            if not units or len(units) > 24:
+                raise RenderError("TEXT_REVEAL_LIMIT", "Text reveal supports 1 to 24 words or lines")
+            for unit_index in range(len(units)):
+                variant = track.model_copy(update={"content": "".join(units[: unit_index + 1]).rstrip()})
+                layer, align_factor, anchor_x, anchor_y = _make_text_layer(
+                    variant, i * 24 + unit_index, local_font, width, height, fps, workdir
                 )
-                label += "p"
-            next_label = f"textmix{i}"
-            anchor = f"{anchor_x}-overlay_w*{align_factor:.4f}"
-            filters.append(
-                f"[{previous}][{label}]overlay=x='{anchor}':y={anchor_y}:eof_action=pass:"
-                f"enable='between(t,{start:.6f},{end:.6f})'[{next_label}]"
-            )
-            previous = next_label
-            input_index += 1
+                text_layer_args.extend(["-loop", "1", "-framerate", str(fps), "-i", str(layer)])
+                label = f"text{i}_{unit_index}"
+                start_frame = track.startFrame + round(unit_index * min(track.durationFrames, fps * 2) / len(units))
+                end_frame = (track.startFrame + round((unit_index + 1) * min(track.durationFrames, fps * 2) / len(units))) if unit_index < len(units) - 1 else track.startFrame + track.durationFrames
+                start = start_frame / fps
+                end = end_frame / fps
+                filters.append(f"[{input_index}:v]format=rgba,setpts=PTS-STARTPTS[{label}]")
+                if track.animation == "fade-in":
+                    filters.append(f"[{label}]fade=t=in:st=0:d=0.25:alpha=1[{label}f]")
+                    label += "f"
+                elif track.animation == "pop":
+                    filters.append(
+                        f"[{label}]scale=w='iw*(0.8+0.2*min(t/0.18\\,1))':"
+                        f"h='ih*(0.8+0.2*min(t/0.18\\,1))':eval=frame[{label}p]"
+                    )
+                    label += "p"
+                next_label = f"textmix{i}_{unit_index}"
+                anchor = f"{anchor_x}-overlay_w*{align_factor:.4f}"
+                filters.append(
+                    f"[{previous}][{label}]overlay=x='{anchor}':y={anchor_y}:eof_action=pass:"
+                    f"enable='between(t,{start:.6f},{end:.6f})'[{next_label}]"
+                )
+                previous = next_label
+                input_index += 1
         input_args.extend(text_layer_args)
         if audio_tracks:
-            track = audio_tracks[0]
-            audio_path = asset_paths[track.assetId]
-            input_args.extend(["-ss", f"{track.sourceStartFrame / fps:.6f}", "-i", str(audio_path)])
-            audio_input = input_index
-            start = track.startFrame / fps
-            duration = track.durationFrames / fps
-            audio_chain = f"[{audio_input}:a]atrim=duration={duration:.6f},asetpts=PTS-STARTPTS,volume={track.gain:.4f}"
-            if track.fadeInFrames:
-                audio_chain += f",afade=t=in:st=0:d={track.fadeInFrames / fps:.6f}"
-            if track.fadeOutFrames:
-                fade_start = max(0, duration - track.fadeOutFrames / fps)
-                audio_chain += f",afade=t=out:st={fade_start:.6f}:d={track.fadeOutFrames / fps:.6f}"
-            audio_chain += (
-                f",adelay={round(start * 1000)}:all=1,apad=whole_dur={frames / fps:.6f}[aout]"
-            )
-            filters.append(audio_chain)
+            audio_labels: list[str] = []
+            narration_labels: list[str] = []
+            ducked_music_labels: list[str] = []
+            for audio_index, track in enumerate(audio_tracks):
+                audio_path = asset_paths[track.assetId]
+                if track.loop:
+                    input_args.extend(["-stream_loop", "-1"])
+                input_args.extend(
+                    ["-ss", f"{track.sourceStartFrame / fps:.6f}", "-i", str(audio_path)]
+                )
+                audio_input = input_index
+                input_index += 1
+                start = track.startFrame / fps
+                duration = track.durationFrames / fps
+                chain = (
+                    f"[{audio_input}:a]atrim=duration={duration:.6f},asetpts=PTS-STARTPTS,"
+                    f"volume={track.gain:.4f}"
+                )
+                if track.fadeInFrames:
+                    chain += f",afade=t=in:st=0:d={track.fadeInFrames / fps:.6f}"
+                if track.fadeOutFrames:
+                    fade_start = max(0, duration - track.fadeOutFrames / fps)
+                    chain += f",afade=t=out:st={fade_start:.6f}:d={track.fadeOutFrames / fps:.6f}"
+                label = f"audio{audio_index}"
+                chain += (
+                    f",adelay={round(start * 1000)}:all=1,apad=whole_dur={frames / fps:.6f},"
+                    f"atrim=duration={frames / fps:.6f}[{label}]"
+                )
+                filters.append(chain)
+                audio_labels.append(label)
+                if track.role == "narration":
+                    narration_labels.append(label)
+                if track.role == "music" and track.ducking:
+                    ducked_music_labels.append(label)
+            if narration_labels and ducked_music_labels:
+                sidechain = "narration_sidechain"
+                split_side_labels: list[str] = []
+                for index, label in enumerate(narration_labels):
+                    mix_label = f"narration_mix{index}"
+                    side_label = f"narration_side{index}"
+                    filters.append(f"[{label}]asplit=2[{mix_label}][{side_label}]")
+                    audio_labels[audio_labels.index(label)] = mix_label
+                    split_side_labels.append(side_label)
+                if len(split_side_labels) == 1:
+                    filters.append(f"[{split_side_labels[0]}]anull[{sidechain}]")
+                else:
+                    inputs = "".join(f"[{label}]" for label in split_side_labels)
+                    filters.append(
+                        f"{inputs}amix=inputs={len(split_side_labels)}:duration=longest:"
+                        f"normalize=0:dropout_transition=0[{sidechain}]"
+                    )
+                duck_side_labels = [sidechain]
+                if len(ducked_music_labels) > 1:
+                    duck_side_labels = [
+                        f"duck_side{index}" for index in range(len(ducked_music_labels))
+                    ]
+                    outputs = "".join(f"[{label}]" for label in duck_side_labels)
+                    filters.append(
+                        f"[{sidechain}]asplit={len(ducked_music_labels)}{outputs}"
+                    )
+                for index, label in enumerate(ducked_music_labels):
+                    ducked = f"ducked_music{index}"
+                    filters.append(
+                        f"[{label}][{duck_side_labels[index]}]sidechaincompress=threshold=0.035:ratio=8:"
+                        f"attack=20:release=300[{ducked}]"
+                    )
+                    audio_labels[audio_labels.index(label)] = ducked
+            if len(audio_labels) == 1:
+                mix_input = f"[{audio_labels[0]}]"
+            else:
+                mix_input = "".join(f"[{label}]" for label in audio_labels)
+                filters.append(
+                    f"{mix_input}amix=inputs={len(audio_labels)}:duration=longest:"
+                    "normalize=0:dropout_transition=0[audiomix]"
+                )
+                mix_input = "[audiomix]"
+            filters.append(f"{mix_input}alimiter=limit=0.89:level=disabled[aout]")
             output_audio = ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
         else:
             output_audio = ["-an"]

@@ -9,6 +9,7 @@ dependencies = [
     "pydantic==2.11.3",
     "pillow==13.0.0",
     "fonttools[woff]==4.61.0",
+    "regex==2025.11.3",
 ]
 
 [project.scripts]

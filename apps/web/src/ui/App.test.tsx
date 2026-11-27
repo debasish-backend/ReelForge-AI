@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { EditorManifest } from "./editor-model";
 import { App } from "./App";
 
 const { socketOn, socketDisconnect } = vi.hoisted(() => ({
@@ -84,16 +85,19 @@ describe("ReelForge library and projects", () => {
   it("shows an empty local-first project library", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => ({
+      vi.fn(async (input: RequestInfo | URL) => ({
         ok: true,
-        json: async () => ({
-          status: "ok",
-          service: "api",
-          items: [],
-          total: 0,
-          page: 1,
-          pageSize: 24,
-        }),
+        json: async () =>
+          String(input).match(/\/(templates|brand-profiles)$/)
+            ? []
+            : {
+                status: "ok",
+                service: "api",
+                items: [],
+                total: 0,
+                page: 1,
+                pageSize: 24,
+              },
       })),
     );
     renderApp();
@@ -120,6 +124,11 @@ describe("ReelForge library and projects", () => {
         let body: unknown = {};
         if (url.pathname.endsWith("/health"))
           body = { status: "ok", service: "api" };
+        else if (
+          url.pathname.endsWith("/templates") ||
+          url.pathname.endsWith("/brand-profiles")
+        )
+          body = [];
         else if (url.pathname.endsWith("/projects") && method === "GET")
           body = { items: [], total: 0, page: 1, pageSize: 24 };
         else if (url.pathname.endsWith("/assets"))
@@ -359,6 +368,158 @@ describe("ReelForge library and projects", () => {
         (track) => track.type === "text" && track.content === "नमस्ते, reel",
       ),
     ).toBe(true);
+  });
+
+  it("adds mixed audio clips, script captions, SRT timing and reports missing Piper voices", async () => {
+    window.history.pushState({}, "", `/projects/${projectId}`);
+    const music = {
+      ...asset,
+      id: "018f7f5a-3b2c-7abc-8def-2123456789ab",
+      originalName: "music.wav",
+      displayName: "music.wav",
+      kind: "audio" as const,
+      mimeType: "audio/wav",
+      thumbnailUrl: `/api/v1/assets/${assetId}/thumbnail`,
+      contentUrl: `/api/v1/assets/${assetId}/content`,
+      metadata: { durationSeconds: 8 },
+    };
+    const saved: EditorManifest[] = [];
+    let latestVersion: Omit<
+      NonNullable<typeof project.latestVersion>,
+      "manifest"
+    > & {
+      manifest: EditorManifest;
+    } = {
+      ...project.latestVersion!,
+      manifest: emptyManifest as EditorManifest,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/audio-studio/voices")
+          return {
+            ok: true,
+            json: async () => ({
+              available: false,
+              voices: [],
+              message:
+                "Piper is not installed. Install Piper and add a licensed voice model.",
+            }),
+          };
+        if (url.pathname.endsWith("/health"))
+          return {
+            ok: true,
+            json: async () => ({ status: "ok", service: "api" }),
+          };
+        if (url.pathname === `/api/v1/projects/${projectId}`)
+          return {
+            ok: true,
+            json: async () => ({ ...project, latestVersion }),
+          };
+        if (url.pathname === "/api/v1/assets")
+          return {
+            ok: true,
+            json: async () => ({
+              items: [music],
+              total: 1,
+              page: 1,
+              pageSize: 100,
+            }),
+          };
+        if (
+          url.pathname === `/api/v1/projects/${projectId}/versions` &&
+          method === "GET"
+        )
+          return {
+            ok: true,
+            json: async () => ({
+              items: [latestVersion],
+              total: 1,
+              page: 1,
+              pageSize: 50,
+            }),
+          };
+        if (
+          url.pathname === `/api/v1/projects/${projectId}/versions` &&
+          method === "POST"
+        ) {
+          const body = JSON.parse(String(init?.body)) as {
+            manifest: EditorManifest;
+          };
+          saved.push(body.manifest);
+          latestVersion = {
+            ...latestVersion,
+            id: `version-${saved.length + 1}`,
+            version: saved.length + 1,
+            manifest: body.manifest,
+          };
+          return { ok: true, json: async () => latestVersion };
+        }
+        if (url.pathname === "/api/v1/render-jobs")
+          return {
+            ok: true,
+            json: async () => ({ items: [], total: 0, page: 1, pageSize: 50 }),
+          };
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+    renderApp();
+
+    expect(await screen.findByRole("heading", { name: "Canvas" })).toBeTruthy();
+    expect(
+      await screen.findByText(
+        "Piper is not installed. Install Piper and add a licensed voice model.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add music.wav to timeline" }),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "Audio role" }), {
+      target: { value: "narration" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Loop audio clip" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add music.wav to timeline" }),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "Audio role" }), {
+      target: { value: "music" },
+    });
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "Duck music under narration" }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Caption script" }), {
+      target: { value: "A first caption\nA second caption" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add timed captions" }));
+    await waitFor(() => expect(saved.length).toBeGreaterThan(0), {
+      timeout: 5000,
+    });
+    const manifest = saved.at(-1)!;
+    expect(
+      manifest.tracks.filter((track) => track.type === "audio"),
+    ).toHaveLength(2);
+    expect(manifest.tracks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "audio",
+          role: "narration",
+          loop: true,
+        }),
+        expect.objectContaining({
+          type: "audio",
+          role: "music",
+          ducking: true,
+        }),
+        expect.objectContaining({
+          type: "text",
+          caption: true,
+          content: "A first caption",
+        }),
+      ]),
+    );
+    expect(screen.getByRole("button", { name: "Download SRT" })).toBeTruthy();
   });
 
   it("shows persisted queue progress, retries failures, and links verified exports", async () => {

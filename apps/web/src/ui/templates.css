@@ -1,0 +1,118 @@
+.template-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 20px 0;
+}
+.template-card {
+  text-align: left;
+  border: 1px solid #3e4355;
+  border-radius: 12px;
+  padding: 10px;
+  background: #1b1e29;
+  color: #fff;
+  cursor: pointer;
+}
+.template-card[aria-pressed="true"] {
+  outline: 2px solid #e9b789;
+}
+.template-card > strong,
+.template-card > small {
+  display: block;
+  margin-top: 7px;
+}
+.template-card > small {
+  color: #adb2c0;
+}
+.template-mini {
+  aspect-ratio: 9/16;
+  max-height: 190px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 12px;
+  gap: 10px;
+}
+.template-mini b {
+  font-size: 18px;
+}
+.template-mini small {
+  font-size: 11px;
+}
+.template-workbench {
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+  padding: 20px;
+  border: 1px solid #3e4355;
+  border-radius: 12px;
+  background: #1b1e29;
+}
+.template-form,
+.brand-panel form {
+  display: grid;
+  gap: 12px;
+  min-width: min(100%, 280px);
+  flex: 1;
+}
+.template-form label,
+.brand-panel label {
+  display: grid;
+  gap: 4px;
+  color: #ddd;
+}
+.template-form input,
+.template-form select,
+.brand-panel input,
+.brand-panel select {
+  min-height: 36px;
+}
+.template-live-preview {
+  width: 200px;
+  aspect-ratio: 9/16;
+  border: 1px solid #6c7182;
+  border-radius: 10px;
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 20px;
+  text-align: center;
+  color: white;
+}
+.template-preview-title {
+  font-size: 25px;
+  font-weight: 700;
+}
+.template-preview-subtitle {
+  font-size: 15px;
+}
+.template-live-preview small {
+  margin-top: auto;
+  text-align: right;
+}
+.template-live-preview em {
+  font-size: 9px;
+  color: #fff9;
+}
+.brand-panel {
+  margin: 24px 0;
+  padding: 18px;
+  border: 1px solid #3e4355;
+  border-radius: 12px;
+}
+.brand-panel summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+.brand-panel form {
+  margin-top: 18px;
+  max-width: 500px;
+}
+.brand-panel label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+}

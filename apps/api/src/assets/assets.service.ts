@@ -432,18 +432,20 @@ export class AssetsService implements OnModuleInit {
         code: "ASSET_NOT_FOUND",
         message: "Asset was not found",
       });
-    const [usages, renderUsages] = await Promise.all([
+    const [usages, renderUsages, brandUsages] = await Promise.all([
       this.database.assetUsage.count({ where: { assetId } }),
       this.database.renderJobAsset.count({ where: { assetId } }),
+      this.database.brandProfile.count({ where: { fontAssetId: assetId } }),
     ]);
-    if (usages || renderUsages) {
+    if (usages || renderUsages || brandUsages) {
       throw new ConflictException({
         code: "ASSET_IN_USE",
         message:
-          "Asset is referenced by a project version or retryable render job",
+          "Asset is referenced by a project version, retryable render job or brand profile",
         details: {
           versionReferences: usages,
           renderJobReferences: renderUsages,
+          brandProfileReferences: brandUsages,
         },
       });
     }
@@ -476,7 +478,8 @@ export class AssetsService implements OnModuleInit {
       ) {
         throw new ConflictException({
           code: "ASSET_IN_USE",
-          message: "Asset became referenced by a project version or render job",
+          message:
+            "Asset became referenced by a project version, render job or brand profile",
         });
       }
       throw error;

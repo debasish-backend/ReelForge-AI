@@ -3,6 +3,8 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import type { EditorManifest, EditorState, EditorTrack } from "./editor-model";
 import {
   applyManifestEdit,
+  captionTracksFromScript,
+  captionsToSrt,
   mediaTrack,
   normalizedTracks,
   redoEditor,
@@ -54,8 +56,34 @@ function formatTime(frame: number, fps: number) {
 function trackFilter(track: EditorTrack): string {
   const effects = track.effects ?? [];
   const values = { brightness: 1, contrast: 1, saturation: 1 };
-  for (const effect of effects) values[effect.type] = 1 + effect.amount;
+  for (const effect of effects)
+    if (effect.type in values)
+      values[effect.type as keyof typeof values] = 1 + effect.amount;
   return `brightness(${values.brightness}) contrast(${values.contrast}) saturate(${values.saturation})`;
+}
+
+function revealedText(track: EditorTrack, frame: number, fps: number): string {
+  const content = track.content ?? "";
+  if (track.animation !== "word-reveal" && track.animation !== "line-reveal")
+    return content;
+  const units =
+    track.animation === "line-reveal"
+      ? content.split(/(?<=\n)/u)
+      : [
+          ...new Intl.Segmenter(undefined, { granularity: "word" }).segment(
+            content,
+          ),
+        ].map((segment) => segment.segment);
+  const progress = Math.min(
+    1,
+    Math.max(
+      0,
+      (frame - track.startFrame) / Math.min(track.durationFrames, fps * 2),
+    ),
+  );
+  return units
+    .slice(0, Math.max(1, Math.ceil(progress * units.length)))
+    .join("");
 }
 
 export function VisualEditor({
@@ -65,6 +93,7 @@ export function VisualEditor({
   saveVersion,
   onSaved,
   onQueue,
+  onAssetsChanged,
 }: {
   projectId: string;
   version: Version;
@@ -72,6 +101,7 @@ export function VisualEditor({
   saveVersion: SaveFunction;
   onSaved: (version: Version) => void;
   onQueue: (profile: "preview" | "final") => void;
+  onAssetsChanged: () => void;
 }) {
   const [editor, setEditor] = useState<EditorState>(() => ({
     manifest: structuredClone(version.manifest),
@@ -96,6 +126,22 @@ export function VisualEditor({
     duration: number;
   } | null>(null);
   const [notice, setNotice] = useState("");
+  const [captionScript, setCaptionScript] = useState("");
+  const [ttsLanguage, setTtsLanguage] = useState("en_US");
+  const [ttsText, setTtsText] = useState("");
+  const [ttsVoices, setTtsVoices] = useState<{
+    available: boolean;
+    voices: Array<{
+      id: string;
+      name: string;
+      languages: string[];
+      license: string;
+    }>;
+    message: string | null;
+  } | null>(null);
+  const [ttsError, setTtsError] = useState("");
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [ttsVoiceId, setTtsVoiceId] = useState("");
   const [binFilter, setBinFilter] = useState<
     "all" | "video" | "image" | "audio"
   >("all");
@@ -134,7 +180,11 @@ export function VisualEditor({
   const updateTracks = useCallback(
     (fn: (tracks: EditorTrack[]) => EditorTrack[]) => {
       const current = currentEditorRef.current.manifest;
-      commit({ ...current, tracks: normalizedTracks(fn(current.tracks)) });
+      commit({
+        ...current,
+        schemaVersion: 2,
+        tracks: normalizedTracks(fn(current.tracks)),
+      });
     },
     [commit],
   );
@@ -223,8 +273,13 @@ export function VisualEditor({
       } else if (track.type === "audio") {
         const audio = audioRefs.current.get(track.id);
         if (audio && activeAt(track, frame)) {
+          const asset = assets.find((item) => item.id === track.assetId);
+          const sourceStart = (track.sourceStartFrame ?? 0) / fps;
+          const elapsed = (frame - track.startFrame) / fps;
+          const sourceDuration = asset?.metadata.durationSeconds ?? 0;
+          const loopDuration = Math.max(0.05, sourceDuration - sourceStart);
           const target =
-            ((track.sourceStartFrame ?? 0) + frame - track.startFrame) / fps;
+            sourceStart + (track.loop ? elapsed % loopDuration : elapsed);
           if (
             Number.isFinite(target) &&
             Math.abs(audio.currentTime - target) > 0.22
@@ -239,13 +294,23 @@ export function VisualEditor({
           const fadeOut = track.fadeOutFrames
             ? Math.min(1, remainingFrames / track.fadeOutFrames)
             : 1;
+          const narrationActive = editor.manifest.tracks.some(
+            (item) =>
+              item.type === "audio" &&
+              item.role === "narration" &&
+              activeAt(item, frame),
+          );
+          const duck =
+            track.role === "music" && track.ducking && narrationActive
+              ? 0.28
+              : 1;
           audio.volume = muted
             ? 0
             : Math.max(
                 0,
                 Math.min(
                   1,
-                  (track.gain ?? 1) * masterVolume * fadeIn * fadeOut,
+                  (track.gain ?? 1) * masterVolume * fadeIn * fadeOut * duck,
                 ),
               );
           if (playing && audio.paused) {
@@ -257,7 +322,15 @@ export function VisualEditor({
         } else if (audio && !audio.paused) audio.pause();
       }
     }
-  }, [editor.manifest.tracks, frame, fps, playing, muted, masterVolume]);
+  }, [
+    editor.manifest.tracks,
+    frame,
+    fps,
+    playing,
+    muted,
+    masterVolume,
+    assets,
+  ]);
 
   const selected =
     editor.manifest.tracks.find((track) => track.id === selectedId) ?? null;
@@ -281,27 +354,136 @@ export function VisualEditor({
   );
   const frameWidth = timelineRef.current?.clientWidth ?? 900;
 
-  const addAsset = (asset: Asset) => {
-    const track = mediaTrack(asset, fps, duration, frame);
+  const addAsset = (
+    asset: Asset,
+    role: "music" | "narration" | "effect" = "music",
+  ) => {
+    const created = mediaTrack(asset, fps, duration, frame);
+    const track = created?.type === "audio" ? { ...created, role } : created;
     if (!track) {
       setNotice(
-        asset.kind === "audio" &&
-          editor.manifest.tracks.some((item) => item.type === "audio")
-          ? "The renderer supports one audio clip at a time."
-          : "This clip does not fit at the playhead. Shorten the project or move the playhead.",
+        "This clip does not fit at the playhead. Shorten the project or move the playhead.",
       );
-      return;
-    }
-    if (
-      editor.manifest.tracks.some((item) => item.type === "audio") &&
-      track.type === "audio"
-    ) {
-      setNotice("The renderer supports one audio clip at a time.");
       return;
     }
     updateTracks((tracks) => [...tracks, track]);
     setSelectedId(track.id);
     setNotice(`${asset.displayName} added to the timeline.`);
+  };
+  const addCaptions = () => {
+    const tracks = captionTracksFromScript(captionScript, fps, duration, frame);
+    if (!tracks.length) {
+      setNotice(
+        "Add up to 64 lines of script with enough sequence time for captions.",
+      );
+      return;
+    }
+    if (editor.manifest.tracks.length + tracks.length > 64) {
+      setNotice("This sequence has reached its 64 layer limit.");
+      return;
+    }
+    updateTracks((existing) => [...existing, ...tracks]);
+    setSelectedId(tracks[0]!.id);
+    setCaptionScript("");
+  };
+  const downloadSrt = () => {
+    const srt = captionsToSrt(editor.manifest.tracks, fps);
+    if (!srt) return;
+    const url = URL.createObjectURL(
+      new Blob([srt], { type: "text/plain;charset=utf-8" }),
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${projectId}-captions.srt`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch(
+      `${API_ORIGIN}/api/v1/audio-studio/voices?language=${encodeURIComponent(ttsLanguage)}`,
+      {
+        signal: controller.signal,
+      },
+    )
+      .then(async (response) => {
+        const data = (await response.json()) as typeof ttsVoices & {
+          message?: string;
+        };
+        if (!response.ok)
+          throw new Error(
+            data.message ?? "Local voice discovery is unavailable.",
+          );
+        setTtsVoices(data);
+        setTtsVoiceId(data?.voices[0]?.id ?? "");
+        setTtsError("");
+      })
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError")
+          return;
+        setTtsVoices(null);
+        setTtsError(
+          error instanceof Error
+            ? error.message
+            : "Local voice discovery failed.",
+        );
+      });
+    return () => controller.abort();
+  }, [ttsLanguage]);
+
+  const generateNarration = async () => {
+    setTtsBusy(true);
+    setTtsError("");
+    try {
+      const response = await fetch(`${API_ORIGIN}/api/v1/audio-studio/speech`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voiceId: ttsVoiceId,
+          text: ttsText,
+          language: ttsLanguage,
+        }),
+      });
+      if (!response.ok) {
+        const failure = (await response.json()) as { message?: string };
+        throw new Error(failure.message ?? "Narration could not be generated.");
+      }
+      const voice = ttsVoices?.voices.find((item) => item.id === ttsVoiceId);
+      const audio = await response.blob();
+      const query = new URLSearchParams({
+        kind: "audio",
+        name: "local-narration.wav",
+        license: `Piper voice: ${voice?.license ?? "license not provided"}`,
+        source: "Generated locally with Piper",
+      });
+      const imported = await fetch(
+        `${API_ORIGIN}/api/v1/assets/import?${query}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: audio,
+        },
+      );
+      const result = (await imported.json()) as {
+        asset?: Asset;
+        message?: string;
+      };
+      if (!imported.ok || !result.asset)
+        throw new Error(
+          result.message ??
+            "Generated audio could not be added to the library.",
+        );
+      onAssetsChanged();
+      addAsset(result.asset, "narration");
+      setTtsText("");
+    } catch (error) {
+      setTtsError(
+        error instanceof Error ? error.message : "Narration generation failed.",
+      );
+    } finally {
+      setTtsBusy(false);
+    }
   };
   const addText = () => {
     const track = textTrack(fps, duration, frame);
@@ -732,6 +914,91 @@ export function VisualEditor({
           <button className="studio-text-add" onClick={addText}>
             ＋ Add text layer
           </button>
+          <details className="audio-script-tools">
+            <summary>Captions from script</summary>
+            <label>
+              One caption per line
+              <textarea
+                aria-label="Caption script"
+                maxLength={8000}
+                rows={5}
+                value={captionScript}
+                onChange={(event) => setCaptionScript(event.target.value)}
+                placeholder="Add a line for each caption…"
+              />
+            </label>
+            <button
+              className="secondary"
+              onClick={addCaptions}
+              disabled={!captionScript.trim()}
+            >
+              Add timed captions
+            </button>
+          </details>
+          <details className="audio-script-tools">
+            <summary>Optional local narration</summary>
+            <label>
+              Language
+              <select
+                aria-label="Narration language"
+                value={ttsLanguage}
+                onChange={(event) => setTtsLanguage(event.target.value)}
+              >
+                <option value="en_US">English</option>
+                <option value="hi_IN">Hindi</option>
+                <option value="or_IN">Odia</option>
+              </select>
+            </label>
+            {ttsError && (
+              <p role="alert" className="form-error">
+                {ttsError}
+              </p>
+            )}
+            {ttsVoices && !ttsVoices.voices.length && (
+              <p role="status">
+                {ttsVoices.message ??
+                  "No installed Piper voice supports this language."}
+              </p>
+            )}
+            {ttsVoices?.voices.length ? (
+              <>
+                <label>
+                  Local voice
+                  <select
+                    aria-label="Piper voice"
+                    value={ttsVoiceId}
+                    onChange={(event) => setTtsVoiceId(event.target.value)}
+                  >
+                    {ttsVoices.voices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.name} · {voice.languages.join(", ")} ·{" "}
+                        {voice.license}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Narration text
+                  <textarea
+                    aria-label="Narration text"
+                    maxLength={1200}
+                    rows={4}
+                    value={ttsText}
+                    onChange={(event) => setTtsText(event.target.value)}
+                  />
+                </label>
+                <button
+                  className="secondary"
+                  disabled={ttsBusy || !ttsText.trim()}
+                  onClick={() => void generateNarration()}
+                >
+                  {ttsBusy
+                    ? "Generating locally…"
+                    : "Generate and add narration"}
+                </button>
+              </>
+            ) : null}
+          </details>
         </aside>
 
         <section className="studio-center" aria-label="Preview and timeline">
@@ -746,7 +1013,13 @@ export function VisualEditor({
             </span>
           </div>
           <div className="canvas-stage">
-            <div className="preview-canvas" aria-label="9 by 16 video preview">
+            <div
+              className="preview-canvas"
+              aria-label="9 by 16 video preview"
+              style={{
+                backgroundColor: editor.manifest.composition.backgroundColor,
+              }}
+            >
               {assets
                 .filter((asset) => asset.kind === "font")
                 .map((font) => (
@@ -799,8 +1072,14 @@ export function VisualEditor({
                       }
                     : {
                         objectFit: track.fit ?? "cover",
-                        transform: `translate(calc(-50% + ${(transform?.x ?? 0) * 100}%), calc(-50% + ${(transform?.y ?? 0) * 100}%)) scale(${transform?.scale ?? 1})`,
+                        transform: `translate(calc(-50% + ${((transform?.x ?? 0) + (track.effects?.find((effect) => effect.type === "pan-zoom")?.amount ?? 0) * 0.06 * Math.min(1, elapsedSeconds / (track.durationFrames / fps))) * 100}%), calc(-50% + ${(transform?.y ?? 0) * 100}%)) scale(${(transform?.scale ?? 1) * (1 + (track.effects?.find((effect) => effect.type === "pan-zoom")?.amount ?? 0) * 0.18 * Math.min(1, elapsedSeconds / (track.durationFrames / fps)))})`,
                         filter: trackFilter(track),
+                        opacity:
+                          1 -
+                          (track.effects?.find(
+                            (effect) => effect.type === "fade",
+                          )?.amount ?? 0) *
+                            Math.max(0, 1 - elapsedSeconds / 0.5),
                       };
                 if (track.type === "text")
                   return (
@@ -814,7 +1093,7 @@ export function VisualEditor({
                       }}
                       onClick={() => setSelectedId(track.id)}
                     >
-                      {track.content}
+                      {revealedText(track, frame, fps)}
                     </div>
                   );
                 if (!src) return null;
@@ -944,6 +1223,13 @@ export function VisualEditor({
                 <h2>Timeline</h2>
               </div>
               <div className="timeline-tools">
+                {editor.manifest.tracks.some(
+                  (track) => track.type === "text" && track.caption,
+                ) && (
+                  <button className="secondary" onClick={downloadSrt}>
+                    Download SRT
+                  </button>
+                )}
                 <button className="secondary" onClick={splitSelected}>
                   Split <kbd>S</kbd>
                 </button>
@@ -1048,6 +1334,15 @@ export function VisualEditor({
                               left: `${(pos.start / duration) * 100}%`,
                               width: `${Math.max(0.35, (pos.duration / duration) * 100)}%`,
                               zIndex: 2 + track.zIndex,
+                              ...(track.type === "audio" &&
+                              assets.find((asset) => asset.id === track.assetId)
+                                ?.thumbnailUrl
+                                ? {
+                                    backgroundImage: `linear-gradient(#39263db8, #39263db8), url(${API_ORIGIN}${assets.find((asset) => asset.id === track.assetId)?.thumbnailUrl})`,
+                                    backgroundSize: "cover",
+                                    backgroundPosition: "center",
+                                  }
+                                : {}),
                             }}
                             onClick={() => setSelectedId(track.id)}
                             onPointerDown={(event) =>
@@ -1265,6 +1560,8 @@ export function VisualEditor({
                       <option value="none">None</option>
                       <option value="fade-in">Fade in</option>
                       <option value="pop">Pop</option>
+                      <option value="word-reveal">Reveal words</option>
+                      <option value="line-reveal">Reveal lines</option>
                     </select>
                   </label>
                   <label>
@@ -1370,7 +1667,11 @@ export function VisualEditor({
                       <input
                         aria-label={`${effect.type} effect`}
                         type="range"
-                        min="-1"
+                        min={
+                          ["vignette", "pan-zoom", "fade"].includes(effect.type)
+                            ? "0"
+                            : "-1"
+                        }
                         max="1"
                         step="0.05"
                         value={effect.amount}
@@ -1391,7 +1692,16 @@ export function VisualEditor({
                     </label>
                   ))}
                   <div className="effect-buttons">
-                    {(["brightness", "contrast", "saturation"] as const)
+                    {(
+                      [
+                        "brightness",
+                        "contrast",
+                        "saturation",
+                        "vignette",
+                        "pan-zoom",
+                        "fade",
+                      ] as const
+                    )
                       .filter(
                         (type) =>
                           !selected.effects?.some(
@@ -1419,6 +1729,79 @@ export function VisualEditor({
               )}
               {selected.type === "audio" && (
                 <>
+                  <label>
+                    Audio role
+                    <select
+                      aria-label="Audio role"
+                      value={selected.role ?? "music"}
+                      onChange={(event) =>
+                        changeTrack(selected.id, {
+                          role: event.target.value as
+                            | "music"
+                            | "narration"
+                            | "effect",
+                        })
+                      }
+                    >
+                      <option value="music">Music</option>
+                      <option value="narration">Narration</option>
+                      <option value="effect">Sound effect</option>
+                    </select>
+                  </label>
+                  <label>
+                    Source in frame
+                    <input
+                      aria-label="Audio source in frame"
+                      type="number"
+                      min="0"
+                      max={Math.round(
+                        (assets.find((asset) => asset.id === selected.assetId)
+                          ?.metadata.durationSeconds ?? 0) * fps,
+                      )}
+                      value={selected.sourceStartFrame ?? 0}
+                      onChange={(event) =>
+                        changeTrack(selected.id, {
+                          sourceStartFrame: Math.max(
+                            0,
+                            Math.min(
+                              Math.round(
+                                (assets.find(
+                                  (asset) => asset.id === selected.assetId,
+                                )?.metadata.durationSeconds ?? 0) * fps,
+                              ),
+                              Number(event.target.value),
+                            ),
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="audio-check">
+                    <input
+                      aria-label="Loop audio clip"
+                      type="checkbox"
+                      checked={selected.loop ?? false}
+                      onChange={(event) =>
+                        changeTrack(selected.id, { loop: event.target.checked })
+                      }
+                    />
+                    Loop to fill the clip
+                  </label>
+                  {(selected.role ?? "music") === "music" && (
+                    <label className="audio-check">
+                      <input
+                        aria-label="Duck music under narration"
+                        type="checkbox"
+                        checked={selected.ducking ?? false}
+                        onChange={(event) =>
+                          changeTrack(selected.id, {
+                            ducking: event.target.checked,
+                          })
+                        }
+                      />
+                      Lower music under narration
+                    </label>
+                  )}
                   <label>
                     Clip volume
                     <input

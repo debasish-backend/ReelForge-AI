@@ -8,3 +8,4 @@ Requires-Dist: uvicorn[standard]==0.34.0
 Requires-Dist: pydantic==2.11.3
 Requires-Dist: pillow==13.0.0
 Requires-Dist: fonttools[woff]==4.61.0
+Requires-Dist: regex==2025.11.3

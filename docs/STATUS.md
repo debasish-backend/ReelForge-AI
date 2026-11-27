@@ -1,8 +1,8 @@
 # ReelForge AI implementation status
 
-Last updated: 2026-11-26
-Current phase: 05 — Visual editor
-Overall state: Phases 01–05 implemented and locally verified on Windows. Stop at the Phase 05 boundary. Phase 03's interactive browser seek remains unverified; its HTTP byte-range behavior is covered by integration tests.
+Last updated: 2026-11-27
+Current phase: 08 — AI and stock providers
+Overall state: Phases 01–08 implemented and locally verified on Windows. Stop at the Phase 08 boundary. Phase 03's interactive browser seek, Phase 07's real Piper synthesis, and Phase 08's live external provider calls remain unverified; their local behavior is covered by tests.
 
 ## Architecture decisions
 
@@ -61,6 +61,126 @@ Overall state: Phases 01–05 implemented and locally verified on Windows. Stop 
 - Added editor-model unit tests and an Edge Playwright workflow covering media import to timeline, trim by pointer, text editing, undo/redo, split, playback, autosave, reopen, preview and final queue action.
 - Added an FFmpeg integration fixture that renders an editor manifest through the actual worker and checks extracted frames for text visibility only during its track interval and at the expected canvas position.
 - Browser canvas text anchoring mirrors the worker's safe-area placement rules. Visual transforms/effects and audio fades are reflected in the local browser preview.
+
+## Phase 06 completed
+
+- Added six original, version 1 cinematic templates: Midnight Rain, Ancient Wisdom, Dark Reality, Old Memories, Unspoken Love and Silent Diary. Templates use a generated solid-color background unless the user selects a locally imported image or video; no downloaded media is included.
+- Added a versioned manifest v2 with a canonical JSON Schema and matching strict Pydantic validation. It adds a composition background color, vignette, pan/zoom, fade, and word/line reveal animations. V1 remains supported. Unknown effects, invalid effect amounts and v2-only features in v1 are rejected.
+- Added persistent template catalog and brand profile records, with validated colors, optional local font asset, watermark text/visibility and incrementing brand profile versions. Template instantiation validates catalog version and selected assets, snapshots resolved branding into a new immutable version 1 project manifest, and preserves earlier manifests when a profile changes.
+- Added brand font usage protection so a font asset cannot be deleted while a brand profile references it. Template project snapshots also record asset usage, protecting fonts and visual assets used by saved versions.
+- Added template gallery, editable title/subtitle variables, generated/local visual selection, brand profile creation/version editing, live layout preview, and project creation/duplication flow. The editor now accepts v2 manifests and previews cinematic effects and grapheme-safe word/line reveal.
+- Extended the FFmpeg renderer with explicit background color, vignette, animated pan/zoom, opening fade, and word/line reveal. Reveal segmentation and long-token wrapping use Unicode grapheme clusters; text is still shaped and rasterized through the existing FFmpeg/HarfBuzz path. Reveal is bounded to 24 words or lines with a clear error.
+- Added real synthetic-media integration coverage: each of the six templates is instantiated with generated image media and an OFL font asset, rendered by the actual worker/FFmpeg into a validated preview MP4, then brand changes are checked against old and newly created snapshots. Added v2 schema/Pydantic rejection tests and a focused template gallery test.
+
+## Phase 06 files created or changed
+
+- API/catalog/brand: `apps/api/src/templates/`, `apps/api/src/app.module.ts`, `apps/api/src/projects/projects.module.ts`, `apps/api/src/projects/projects.service.ts`, `apps/api/src/assets/assets.service.ts`.
+- Database: `apps/api/prisma/schema.prisma`, `apps/api/prisma/migrations/20261128000000_templates_brand/migration.sql`.
+- Frontend: `apps/web/src/ui/TemplateGallery.tsx`, `apps/web/src/ui/templates.css`, `apps/web/src/ui/App.tsx`, `apps/web/src/ui/VisualEditor.tsx`, `apps/web/src/ui/editor-model.ts`.
+- Render contract and worker: `packages/render-schema/manifest-v2.schema.json`, `packages/render-schema/src/index.ts`, `services/media-engine/reelforge_worker/models.py`, `services/media-engine/reelforge_worker/renderer.py`, `services/media-engine/pyproject.toml`, `services/media-engine/uv.lock`.
+- Tests: `apps/api/test/projects-assets.spec.ts`, `apps/web/src/ui/TemplateGallery.test.tsx`, `packages/render-schema/tests/manifest.test.ts`, `services/media-engine/tests/test_render.py`.
+
+## Phase 06 acceptance criteria
+
+- Six original named templates can be selected and instantiated as distinct projects — PASS; API integration created all six from generated media and OFL font fixtures.
+- Every template produces a valid manifest and renders with fixture assets — PASS; all six produced real preview MP4s through the worker, and ffprobe validation succeeded.
+- Brand profile changes affect newly instantiated projects and leave prior snapshots unchanged — PASS; integration test updated a profile to version 2 and compared old and new manifest values.
+- Brand typography and watermark are persisted into new project snapshots — PASS; integration test used a local OFL font asset and watermark and verified saved manifest tracks.
+- Cinematic effects and word/line reveal render; unsupported effects are rejected — PASS; actual v2 FFmpeg integration render exercised pan/zoom, vignette, fade and line reveal; JSON Schema and Pydantic tests reject unknown effects, missing amounts and v2 features in v1.
+- Template preview and duplication/project creation — PASS; component test verifies variable preview and project creation request; API test covers template instantiation.
+- Regression checks — PASS; see Phase 06 verification below. Existing editor E2E also passed.
+
+Phase 06 Windows verification, 2026-11-27:
+
+- `corepack pnpm install --frozen-lockfile` — passed with pnpm 10.26.0; lockfile is current. Corepack cache was set to `.cache/corepack` inside the workspace.
+- `uv sync --locked --directory services/media-engine` — passed with the pinned `regex` dependency; uv cache was set to `.cache/uv` inside the workspace.
+- `corepack pnpm build` — passed for shared-types, render-schema, API and web production bundle.
+- `corepack pnpm typecheck` — passed across all TypeScript workspaces.
+- `corepack pnpm lint` — passed across all TypeScript workspaces.
+- `corepack pnpm test` — passed: API 8 tests across 3 suites, web 8 tests across 3 files, render-schema 5 tests (21 total). The API tests include six actual template renders.
+- `corepack pnpm --filter @reelforge/api exec jest --runInBand test/projects-assets.spec.ts` — passed: 2 integration tests, including six template project instantiations, generated PNG and OFL font imports, real worker renders, font snapshot assertions and brand version immutability.
+- `uv run --directory services/media-engine pytest -q` — passed: 16 tests, including real v2 cinematic rendering with FFmpeg; one upstream Starlette/AnyIO `BlockingPortal` deprecation warning remains.
+- `uv run --directory services/media-engine ruff check .` — passed.
+- `corepack pnpm --filter @reelforge/render-schema test` — passed: 5 tests, including unknown effect and missing amount rejection.
+- `corepack pnpm --filter @reelforge/web test:e2e` — passed: 1 Microsoft Edge editor workflow for edit, undo/redo, autosave, reopen, preview and queue regression.
+- `corepack pnpm exec prettier --check <changed TypeScript, TSX, CSS, schema and status files>` — passed; `git diff --check` — passed (Git emitted only line-ending notices).
+- Integration tests applied migrations only to fresh isolated temporary SQLite databases. The default `storage/database/reelforge.db` and user projects were not opened or migrated.
+
+## Phase 07 completed
+
+- Extended v2 audio tracks with loop, role (`music`, `narration`, `effect`) and music-ducking controls while preserving v1 manifests. The render queue now validates and accepts both manifest versions.
+- Expanded the visual editor to add multiple simultaneous audio clips and edit source trim, timing, loop, role, gain, fades and music ducking. HTML preview mixes tracks, loops at the source duration, applies fades and lowers opted-in music during narration. Audio assets already receive a generated `showwavespic` proxy during safe import; the editor displays that waveform thumbnail in the media bin and timeline.
+- Reworked worker audio assembly to trim or loop each clip, place clips at their frame offsets, apply gain/fades, mix multiple tracks, sidechain-compress ducked music under narration, and pass the final mix through an AAC-safe limiter. Output validation now requires silent renders to contain no audio, mixed renders to have AAC whose duration matches the composition within one frame, and measured decoded peak not to exceed 0 dBFS.
+- Added optional offline Piper voice discovery and synthesis in the Python worker with authenticated loopback API proxy routes. Voice IDs resolve only to discovered local models under `storage/voices`; declared language capability and license metadata are exposed. Requests, model size, synthesis time and generated output size/duration are bounded. Generated WAV narration imports into the asset library with provider/license attribution. Piper remains optional and is never downloaded or required.
+- Added script-to-caption generation using one editable text track per line, deterministic word-weighted frame timing, SRT serialization/download, and an SRT inclusion marker on caption tracks. Caption timing remains in the immutable render manifest and the same text tracks render into the MP4.
+- Added worker integration tests for silent output, music-only output, looped multi-track mix, narration sidechain ducking, fade, clip peak and audio duration. Added Piper provider availability, voice language/license metadata, API proxy, multi-audio editor, caption timing and SRT tests.
+
+## Phase 07 files created or changed
+
+- Worker audio/TTS: `services/media-engine/reelforge_worker/audio_studio.py`, `services/media-engine/reelforge_worker/main.py`, `services/media-engine/reelforge_worker/models.py`, `services/media-engine/reelforge_worker/renderer.py`, `services/media-engine/tests/test_render.py`.
+- Local voice storage setup: `scripts/setup.ps1` creates `storage/voices` for optional licensed Piper models.
+- API TTS proxy and render validation: `apps/api/src/audio-studio/`, `apps/api/src/app.module.ts`, `apps/api/src/render-queue/render-queue.service.ts`, `apps/api/test/audio-studio.spec.ts`.
+- Editor and schema: `apps/web/src/ui/VisualEditor.tsx`, `apps/web/src/ui/App.tsx`, `apps/web/src/ui/App.test.tsx`, `apps/web/src/ui/editor-model.ts`, `apps/web/src/ui/editor-model.test.ts`, `apps/web/src/ui/editor.css`, `packages/render-schema/manifest-v2.schema.json`, `packages/render-schema/tests/manifest.test.ts`.
+- Documentation: `docs/STATUS.md`.
+
+## Phase 07 acceptance criteria
+
+- Silent reel renders without an audio stream — PASS; worker output validation rejects an unexpected stream and the real silent preview render asserts AAC is absent.
+- Music-only reel renders and validates duration/peak — PASS; generated tone fixture renders to AAC, and ffprobe plus decoded peak measurement verify composition duration and non-clipping output.
+- Mixed music and narration render; looping, fades and ducking work — PASS; generated 440 Hz music loops under a timed 1000 Hz narration fixture. The integration test confirms the music component falls during narration and the limited mix stays below 0 dBFS.
+- Audio import waveform/proxy and timeline controls — PASS; safe import generates the existing FFmpeg `showwavespic` thumbnail, which the editor uses in the media bin and timeline. Editor component test covers multiple tracks, role, loop and duck controls.
+- Local Piper voices expose language/license and unavailable voices produce a clear error — PASS for discovery metadata and provider-unavailable behavior. Piper is not installed on this host, so synthesis with a real installed Piper model is UNVERIFIED; voice generation is optional.
+- Script captions have manifest timing and optional SRT export — PASS; tests verify generated caption tracks, weighted frame boundaries, SRT timestamps and editor download availability.
+
+Phase 07 Windows verification, 2026-11-27:
+
+- `corepack pnpm install --frozen-lockfile` — passed; lockfile is current. `uv sync --locked --directory services/media-engine` — passed. No additional dependency was required for Phase 07.
+- `corepack pnpm build` — passed for all workspace packages, API and web production bundle.
+- `corepack pnpm typecheck` — passed across all TypeScript workspaces.
+- `corepack pnpm lint` — passed across all TypeScript workspaces.
+- `corepack pnpm test` — passed: API 11 tests across 4 suites, web 11 tests across 3 files, render-schema 6 tests (28 total).
+- `uv run --directory services/media-engine ruff check .` — passed.
+- `uv run --directory services/media-engine pytest -q` — passed: 19 tests, including actual FFmpeg silent, music-only, mixed/ducked audio and MP4 validation. One upstream Starlette/AnyIO deprecation warning remains.
+- `corepack pnpm --filter @reelforge/web test:e2e` — passed: 1 Microsoft Edge editor regression workflow.
+- `scripts/setup.ps1` — PowerShell parser check passed after adding the optional voice-model storage directory; the setup script itself was not run because it applies migrations to the configured local database.
+- `corepack pnpm exec prettier --check <changed source, test, schema and status files>` and `git diff --check` — passed; only Git line-ending notices were emitted.
+- No new third-party dependency was required. The default local database and existing user projects were not opened or migrated.
+
+## Phase 08 completed
+
+- Added the persisted `ContentIdea` SQLite model and migration. Manual drafts include topic, language, hook, scenes with bounded durations, on-screen text, visual keywords, caption and hashtags. CRUD routes validate every field and keep drafts editable; the manual workflow needs no provider keys.
+- Added a server-side content-provider contract with manual, local Ollama Chat API, and configurable OpenAI-compatible Chat Completions adapters. Only availability booleans reach the browser; API keys stay in the API environment and are not included in logs or responses. Ollama URLs must be loopback. The cloud endpoint must be HTTPS and is configured only from local environment settings.
+- AI responses are capped at 256 KiB, requests time out after 30 seconds, retries are limited to two attempts, and output is parsed against a strict structured schema. Malformed JSON/schema output receives one correction attempt; provider 429 responses are returned as rate-limit errors without retrying.
+- Added Pexels photo and video search using its documented API and server-held key. Search responses are normalized and cached in memory for 24 hours, misses are capped at 200 per hour, provider quota/reset headers are honored, and rate limits produce clear 429 errors.
+- Pexels result IDs map to server-held media URLs; callers cannot submit arbitrary download URLs. API and media URLs are validated, media redirects are checked at every hop against the approved Pexels hosts, downloads have a two-minute timeout and 100 MiB limit, and results pass through the existing asset content probe/import pipeline. Imported source/license metadata records the photographer, Pexels page and Pexels License.
+- Added the Ideas & stock screen with manual and generated draft editing, configured-provider selection, Pexels search, visible photographer/source links, and import to the existing media library. No social scraping or posting was introduced.
+
+## Phase 08 files created or changed
+
+- API/provider/persistence: `apps/api/src/discovery/`, `apps/api/src/app.module.ts`, `apps/api/src/assets/assets.module.ts`, `apps/api/prisma/schema.prisma`, `apps/api/prisma/migrations/20261129000000_content_discovery/migration.sql`.
+- UI: `apps/web/src/ui/DiscoveryStudio.tsx`, `apps/web/src/ui/DiscoveryStudio.test.tsx`, `apps/web/src/ui/discovery.css`, `apps/web/src/ui/App.tsx`.
+- Tests: `apps/api/test/discovery.spec.ts`, `apps/api/test/projects-assets.spec.ts`.
+- Configuration and usage docs: `.env.example`, `README.md`, `docs/STATUS.md`.
+
+## Phase 08 acceptance criteria
+
+- Offline manual workflow works with no credentials and drafts remain editable/persistent — PASS; API integration created, edited, listed and deleted an Odia draft in an isolated migrated SQLite database, and the UI test saved a manual draft without any configured provider.
+- Manual, Ollama and configurable cloud provider paths exist; malformed structured output is validated and retries/timeouts are bounded — PASS for implementation and mocked provider behavior; malformed-output correction, cloud request construction, loopback Ollama restrictions and rate-limit handling have tests. Real Ollama/cloud generation is UNVERIFIED because no live provider credentials/model were supplied.
+- Pexels search/import stores attribution and license metadata, caches responses, handles rate limits, and validates downloads and redirects — PASS for mocked behavior including successful import through the normal asset import interface, cache hit, 429, and unsafe redirect rejection. Live Pexels API behavior is UNVERIFIED because no API key was configured.
+- Provider keys are never returned to the browser and no Instagram scraping is used — PASS by API response shape and implementation review; stock search is only through Pexels' documented API.
+- Phase 08 regressions and affected workspaces — PASS; build, typecheck, lint, API/web/schema tests and isolated database migration/integration test passed (see verification below).
+
+Phase 08 Windows verification, 2026-11-27:
+
+- `corepack pnpm --filter @reelforge/api exec prisma generate --schema prisma/schema.prisma` — passed with Prisma 6.6.0.
+- `corepack pnpm build` — passed for all TypeScript workspace packages, Nest API and Vite web production bundle.
+- `corepack pnpm typecheck` — passed across all TypeScript workspaces.
+- `corepack pnpm lint` — passed across all TypeScript workspaces.
+- `corepack pnpm test` — passed: API 19 tests across 5 suites, web 12 tests across 4 files, render-schema 6 tests (37 total). Jest emitted an open-handle diagnostic after API tests; all suites passed and the command exited successfully.
+- `corepack pnpm --filter @reelforge/api exec jest --runInBand test/discovery.spec.ts` — passed: 7 tests covering provider retry/rate-limit behavior, loopback URL validation, Pexels cache and attribution (including deduplicated assets), unsafe redirect rejection, upstream 429, and URL token validation.
+- `corepack pnpm --filter @reelforge/api exec jest --runInBand test/projects-assets.spec.ts` — passed: 3 isolated SQLite/asset integration tests, including offline content draft CRUD and migration deployment.
+- `corepack pnpm --filter @reelforge/web exec vitest run src/ui/DiscoveryStudio.test.tsx` — passed: 1 UI test creates and saves an offline manual draft.
+- No new third-party dependency was required; no provider key was configured or used. The default local database and user projects were not opened or migrated.
 
 ## Files created or changed in Phase 05
 
@@ -208,12 +328,16 @@ Phase 05 Windows verification, 2026-11-26:
 - Worker crash recovery was exercised by restoring a persisted active status into a fresh manager instance; abrupt OS process termination while FFmpeg is running was not tested. API restart during a live render and reconciliation of the same attempt were integration-tested.
 - The API queue uses a 16-minute default timeout and the worker's existing 15-minute FFmpeg timeout. Actual timeout handling is tested by aging the temporary persisted start timestamp; a wall-clock 16-minute wait was not performed.
 - Browser preview is a lightweight HTML/CSS approximation. Text wrapping and font rasterization can differ from FFmpeg; render parity has been checked against a short fixture, not exhaustive scripts, fonts or all effects. Browser media volume is capped at 1, so gains above 1 can sound quieter in preview than in the render.
+- Phase 06 template preview remains a layout preview. Browser word/line reveal and pan/zoom approximate the worker; the worker's line reveal follows its measured font wrapping, and text reveal is limited to 24 words or lines per track.
+- Phase 07 TTS provider discovery and unavailable errors were tested, but real Piper synthesis was not exercised because Piper and voice models are not installed. Install Piper and add licensed local models under `storage/voices` to enable it.
+- Phase 08 Ollama, cloud Chat Completions and Pexels calls were tested with mocked HTTP responses only. No live credentials or local Ollama model were available. Pexels cache and request quota are in-memory per API process and reset on API restart; downloaded stock assets and their source/license attribution are persisted through the existing asset library.
 - Playwright uses mocked API responses and does not exercise a full browser against the live API. API version conflict behavior and worker export are independently integration-tested. One audio track is supported by the renderer; the editor reports that constraint rather than pretending to add another track.
-- Non-zero visual rotation and more than one audio track return explicit unsupported errors. Multiple simultaneous visual overlays are supported, but transitions between video tracks are not introduced by this phase.
+- Non-zero visual rotation returns an explicit unsupported error. Multiple simultaneous visual overlays are supported, but transitions between video tracks are not introduced by this phase.
 - Text wrapping uses Pillow/FreeType metrics without RAQM on this host; shaping itself is performed by FFmpeg/HarfBuzz. Complex scripts are visually checked here, but exhaustive font/line-wrap QA across all user content is not available.
 - FFmpeg must be installed locally with libx264, AAC, drawtext, FreeType and HarfBuzz. Setup detects missing font packages; the renderer rejects a build without HarfBuzz shaping.
 - GitHub Actions was not run remotely. Local Windows commands above passed. The existing Starlette dependency stack emits one upstream deprecation warning.
 
 ## Next steps
 
-- Stop at the Phase 05 boundary. Do not begin Phase 06 until requested.
+- Stop at the Phase 08 boundary. Do not begin Phase 09 until requested.
+- If desired, configure local Ollama, an OpenAI-compatible endpoint and/or `PEXELS_API_KEY` in the ignored local `.env` file, then perform live integration checks. No credentials were needed for the offline content workflow.

@@ -40,7 +40,17 @@ const manifestSchema = JSON.parse(
     "utf8",
   ),
 ) as object;
-const validateManifest = STATUS_FILE_SCHEMA.compile(manifestSchema);
+const manifestV2Schema = JSON.parse(
+  readFileSync(
+    resolve(
+      __dirname,
+      "../../../../packages/render-schema/manifest-v2.schema.json",
+    ),
+    "utf8",
+  ),
+) as object;
+const validateV1 = STATUS_FILE_SCHEMA.compile(manifestSchema);
+const validateV2 = STATUS_FILE_SCHEMA.compile(manifestV2Schema);
 
 type AssetReference = { relativePath: string; sha256: string };
 type WorkerStatus = {
@@ -67,11 +77,16 @@ function parseJson<T>(value: string, label: string): T {
 }
 
 function manifestAssetKinds(value: unknown): Map<string, string> {
-  if (!validateManifest(value)) {
+  const version =
+    value && typeof value === "object" && "schemaVersion" in value
+      ? value.schemaVersion
+      : undefined;
+  const validator = version === 2 ? validateV2 : validateV1;
+  if (!validator(value)) {
     throw new BadRequestException({
       code: "INVALID_RENDER_MANIFEST",
       message: "The selected project version has an invalid render manifest",
-      details: (validateManifest.errors ?? []).map(
+      details: (validator.errors ?? []).map(
         (error) =>
           `${error.instancePath || "/"} ${error.message ?? "is invalid"}`,
       ),

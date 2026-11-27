@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import AsyncIterator
 from uuid import UUID
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 
 from .jobs import IdempotencyConflict, JobConflict, JobNotFound, manager
+from .audio_studio import SpeechRequest, VoiceError, discover_voices, synthesize
 from .models import RenderJobStatus, RenderManifest, RenderRequest, validate_manifest
 from .paths import resolve_storage_path
 from .renderer import RenderError, text_shaping_ready
@@ -128,3 +129,59 @@ def cancel_render(
         return manager.cancel(job_id)
     except JobNotFound as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.get("/internal/audio/voices")
+def audio_voices(
+    language: str | None = None,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    require_internal_token(authorization)
+    return discover_voices(language)
+
+
+@app.post("/internal/audio/speech")
+async def audio_speech(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> Response:
+    require_internal_token(authorization)
+    if request.headers.get("content-length", "0").isdigit() and int(
+        request.headers["content-length"]
+    ) > 8_192:
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "code": "TTS_REQUEST_TOO_LARGE",
+                "message": "Narration request exceeds 8 KiB",
+            },
+        )
+    try:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 8_192:
+                raise HTTPException(
+                    status_code=413,
+                    detail={
+                        "code": "TTS_REQUEST_TOO_LARGE",
+                        "message": "Narration request exceeds 8 KiB",
+                    },
+                )
+        value = SpeechRequest.model_validate_json(bytes(body), strict=True)
+        wav = synthesize(value)
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "TTS_REQUEST_INVALID", "message": "Narration settings are invalid"},
+        ) from error
+    except VoiceError as error:
+        raise HTTPException(
+            status_code=error.status,
+            detail={"code": error.code, "message": str(error)},
+        ) from error
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store"},
+    )

@@ -11,7 +11,13 @@ export type EditorTrack = {
   fit?: "cover" | "contain";
   transform?: { x: number; y: number; scale: number; rotation: number };
   effects?: Array<{
-    type: "brightness" | "contrast" | "saturation";
+    type:
+      | "brightness"
+      | "contrast"
+      | "saturation"
+      | "vignette"
+      | "pan-zoom"
+      | "fade";
     amount: number;
   }>;
   content?: string;
@@ -21,20 +27,25 @@ export type EditorTrack = {
   alignment?: "left" | "center" | "right";
   position?: { x: number; y: number };
   maxWidth?: number;
-  animation?: "none" | "fade-in" | "pop";
+  animation?: "none" | "fade-in" | "pop" | "word-reveal" | "line-reveal";
+  caption?: boolean;
   gain?: number;
   fadeInFrames?: number;
   fadeOutFrames?: number;
+  loop?: boolean;
+  role?: "music" | "narration" | "effect";
+  ducking?: boolean;
 };
 
 export type EditorManifest = {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   projectId: string;
   composition: {
     width: number;
     height: number;
     fps: number;
     durationFrames: number;
+    backgroundColor?: string;
   };
   tracks: EditorTrack[];
   export: {
@@ -136,13 +147,82 @@ export function mediaTrack(
     sourceStartFrame: 0,
   };
   if (asset.kind === "audio")
-    return { ...base, gain: 1, fadeInFrames: 0, fadeOutFrames: 0 };
+    return {
+      ...base,
+      gain: 1,
+      fadeInFrames: 0,
+      fadeOutFrames: 0,
+      loop: false,
+      role: "music",
+      ducking: false,
+    };
   return {
     ...base,
     fit: "cover",
     transform: { x: 0, y: 0, scale: 1, rotation: 0 },
     effects: [],
   };
+}
+
+export function captionTracksFromScript(
+  script: string,
+  fps: number,
+  compositionFrames: number,
+  startFrame = 0,
+): EditorTrack[] {
+  const lines = script
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length || lines.length > 64 || startFrame >= compositionFrames)
+    return [];
+  const available = compositionFrames - startFrame;
+  if (available < lines.length * Math.max(1, Math.round(fps / 2))) return [];
+  const weights = lines.map(
+    (line) =>
+      [
+        ...new Intl.Segmenter(undefined, { granularity: "word" }).segment(line),
+      ].filter((part) => part.isWordLike).length || 1,
+  );
+  const total = weights.reduce((sum, value) => sum + value, 0);
+  let consumed = 0;
+  return lines.map((content, index) => {
+    const begin = startFrame + Math.floor((consumed / total) * available);
+    consumed += weights[index]!;
+    const end =
+      index === lines.length - 1
+        ? compositionFrames
+        : startFrame + Math.floor((consumed / total) * available);
+    return {
+      ...textTrack(fps, compositionFrames, begin),
+      durationFrames: end - begin,
+      content,
+      caption: true,
+      fontSize: 32,
+      position: { x: 0.5, y: 0.82 },
+      maxWidth: 0.84,
+    };
+  });
+}
+
+function srtTimestamp(frame: number, fps: number): string {
+  const milliseconds = Math.round((frame / fps) * 1000);
+  const hours = Math.floor(milliseconds / 3_600_000);
+  const minutes = Math.floor((milliseconds % 3_600_000) / 60_000);
+  const seconds = Math.floor((milliseconds % 60_000) / 1000);
+  const remainder = milliseconds % 1000;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")},${String(remainder).padStart(3, "0")}`;
+}
+
+export function captionsToSrt(tracks: EditorTrack[], fps: number): string {
+  return tracks
+    .filter((track) => track.type === "text" && track.caption && track.content)
+    .sort((a, b) => a.startFrame - b.startFrame || a.zIndex - b.zIndex)
+    .map(
+      (track, index) =>
+        `${index + 1}\n${srtTimestamp(track.startFrame, fps)} --> ${srtTimestamp(track.startFrame + track.durationFrames, fps)}\n${track.content}`,
+    )
+    .join("\n\n");
 }
 
 export function textTrack(

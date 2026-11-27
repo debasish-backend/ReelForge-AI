@@ -38,7 +38,17 @@ const manifestSchema = JSON.parse(
     "utf8",
   ),
 ) as object;
-const validateRenderManifest = manifestValidator.compile(manifestSchema);
+const manifestV2Schema = JSON.parse(
+  readFileSync(
+    resolve(
+      __dirname,
+      "../../../../packages/render-schema/manifest-v2.schema.json",
+    ),
+    "utf8",
+  ),
+) as object;
+const validateV1 = manifestValidator.compile(manifestSchema);
+const validateV2 = manifestValidator.compile(manifestV2Schema);
 
 function requestError(message: string, details?: unknown): BadRequestException {
   return new BadRequestException({
@@ -100,8 +110,13 @@ function assetReferences(manifest: Manifest): Map<string, string> {
 }
 
 function validateManifest(value: unknown, projectId: string): Manifest {
-  if (!validateRenderManifest(value)) {
-    const errors = (validateRenderManifest.errors ?? []).map(
+  const version =
+    value && typeof value === "object" && "schemaVersion" in value
+      ? value.schemaVersion
+      : undefined;
+  const validator = version === 2 ? validateV2 : validateV1;
+  if (!validator(value)) {
+    const errors = (validator.errors ?? []).map(
       (error) =>
         `${error.instancePath || "/"} ${error.message ?? "is invalid"}`,
     );
@@ -121,6 +136,48 @@ function validateManifest(value: unknown, projectId: string): Manifest {
 @Injectable()
 export class ProjectsService {
   constructor(private readonly database: DatabaseService) {}
+
+  async createFromTemplate(
+    name: string,
+    build: (projectId: string) => unknown,
+  ) {
+    const parsed = projectCreateSchema.safeParse({ name });
+    if (!parsed.success)
+      throw requestError("Project name must contain 1 to 100 characters");
+    const projectId = randomUUID();
+    const manifest = validateManifest(build(projectId), projectId);
+    const references = assetReferences(manifest);
+    return this.database.$transaction(async (transaction) => {
+      const ids = [...references.keys()];
+      const assets = ids.length
+        ? await transaction.asset.findMany({ where: { id: { in: ids } } })
+        : [];
+      if (
+        assets.length !== ids.length ||
+        assets.some((asset) => references.get(asset.id) !== asset.kind)
+      )
+        throw requestError("Template references a missing or mismatched asset");
+      const project = await transaction.project.create({
+        data: {
+          id: projectId,
+          name: parsed.data.name,
+          versions: {
+            create: {
+              version: 1,
+              manifest: JSON.stringify(manifest),
+              assetUsages: {
+                create: ids.map((assetId) => ({
+                  asset: { connect: { id: assetId } },
+                })),
+              },
+            },
+          },
+        },
+        include: { versions: { orderBy: { version: "desc" }, take: 1 } },
+      });
+      return this.serializeProject(project);
+    });
+  }
 
   async create(value: unknown) {
     const parsed = projectCreateSchema.safeParse(value);

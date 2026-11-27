@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   applyManifestEdit,
+  captionTracksFromScript,
+  captionsToSrt,
   createEditorState,
   mediaTrack,
   redoEditor,
@@ -78,5 +80,41 @@ describe("timeline editing model", () => {
     expect(anchor.y).toBeCloseTo(0.73, 3);
     const wideTrack = { ...track, maxWidth: 0.84 };
     expect(textAnchor(wideTrack, 360, 640).x).toBe(0.5);
+  });
+
+  it("creates weighted, editable caption tracks and exports their manifest timing as SRT", () => {
+    const captions = captionTracksFromScript(
+      "First short line\nA much longer second caption",
+      30,
+      450,
+      0,
+    );
+    expect(captions).toHaveLength(2);
+    expect(captions[0]).toMatchObject({
+      type: "text",
+      caption: true,
+      startFrame: 0,
+    });
+    expect(captions[1]!.startFrame).toBeGreaterThan(captions[0]!.startFrame);
+    expect(captionsToSrt(captions, 30)).toBe(
+      "1\n00:00:00,000 --> 00:00:05,600\nFirst short line\n\n2\n00:00:05,600 --> 00:00:15,000\nA much longer second caption",
+    );
+    expect(captionTracksFromScript("line\n".repeat(65), 30, 450)).toEqual([]);
+  });
+
+  it("defaults audio tracks to music with explicit editable mix controls", () => {
+    expect(
+      mediaTrack(
+        { id: "music", kind: "audio", metadata: { durationSeconds: 8 } },
+        30,
+        450,
+      ),
+    ).toMatchObject({
+      type: "audio",
+      gain: 1,
+      loop: false,
+      role: "music",
+      ducking: false,
+    });
   });
 });

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -57,6 +59,7 @@ def test_render_full_fifteen_second_profiles_with_indic_text(
     assert output.is_file()
     metadata = validate_output(output, *expected_size, 30, 450, False)
     assert metadata["codec"] == "h264"
+    assert metadata["audioCodec"] is None
     assert metadata["durationSeconds"] == pytest.approx(15, abs=1 / 30)
     assert any(state == "RENDERING" and value > 0.05 for state, value in seen)
 
@@ -114,6 +117,75 @@ def test_optional_audio_is_mixed_as_aac(tmp_path: Path, monkeypatch: pytest.Monk
     output = storage / result["relativePath"]
     metadata = validate_output(output, 360, 640, 30, 120, True)
     assert metadata["audioCodec"] == "aac"
+    assert metadata["audioDurationSeconds"] == pytest.approx(4, abs=1 / 30)
+    assert metadata["audioPeakDbfs"] <= 0
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="FFmpeg unavailable",
+)
+def test_music_loop_narration_ducking_and_limiter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    music = storage / "assets" / "music.wav"
+    narration = storage / "assets" / "narration.wav"
+    for path, frequency in ((music, 440), (narration, 1000)):
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=1", "-y", str(path)],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    music_id, narration_id = uuid4(), uuid4()
+    manifest = json.loads(json.dumps(FIXTURE))
+    manifest["schemaVersion"] = 2
+    manifest["composition"]["durationFrames"] = 120
+    manifest["tracks"][0]["durationFrames"] = 120
+    manifest["tracks"].append({
+        "id": str(uuid4()), "type": "audio", "zIndex": 3, "startFrame": 0,
+        "durationFrames": 120, "assetId": str(music_id), "sourceStartFrame": 0,
+        "gain": 4, "fadeInFrames": 0, "fadeOutFrames": 0, "loop": True,
+        "role": "music", "ducking": True,
+    })
+    manifest["tracks"].append({
+        "id": str(uuid4()), "type": "audio", "zIndex": 4, "startFrame": 0,
+        "durationFrames": 120, "assetId": str(music_id), "sourceStartFrame": 0,
+        "gain": 1, "fadeInFrames": 0, "fadeOutFrames": 0, "loop": True,
+        "role": "music", "ducking": True,
+    })
+    manifest["tracks"].append({
+        "id": str(uuid4()), "type": "audio", "zIndex": 5, "startFrame": 30,
+        "durationFrames": 60, "assetId": str(narration_id), "sourceStartFrame": 0,
+        "gain": 4, "fadeInFrames": 5, "fadeOutFrames": 5, "loop": False,
+        "role": "narration", "ducking": False,
+    })
+    resolved = {
+        music_id: {"relativePath": "assets/music.wav", "sha256": hashlib.sha256(music.read_bytes()).hexdigest()},
+        narration_id: {"relativePath": "assets/narration.wav", "sha256": hashlib.sha256(narration.read_bytes()).hexdigest()},
+    }
+    request = RenderRequest(manifest=validate_manifest(manifest), resolvedAssets=resolved)
+    result = render(uuid4(), request, lambda _state, _value: None, threading.Event())
+    output = storage / result["relativePath"]
+    metadata = validate_output(output, 360, 640, 30, 120, True)
+    assert metadata["audioDurationSeconds"] == pytest.approx(4, abs=1 / 30)
+    assert metadata["audioPeakDbfs"] <= 0
+
+    def tone_amplitude(start: float) -> float:
+        decoded = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(start), "-t", "0.25", "-i", str(output), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        ).stdout
+        samples = struct.unpack(f"<{len(decoded) // 2}h", decoded)
+        cosine = sum(sample * math.cos(2 * math.pi * 440 * index / 8000) for index, sample in enumerate(samples))
+        sine = sum(sample * math.sin(2 * math.pi * 440 * index / 8000) for index, sample in enumerate(samples))
+        return 2 * math.hypot(cosine, sine) / (len(samples) * 32768)
+
+    clear_music = tone_amplitude(0.2)
+    ducked_music = tone_amplitude(1.2)
+    assert ducked_music < clear_music * 0.6
 
 
 def test_missing_resolved_asset_fails_clearly(
@@ -141,6 +213,96 @@ def test_missing_resolved_asset_fails_clearly(
     with pytest.raises(RenderError, match="missing from the resolved render snapshot") as error:
         render(uuid4(), request, lambda _status, _progress: None, threading.Event())
     assert error.value.code == "ASSET_INVALID"
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg unavailable"
+)
+def test_v2_cinematic_effects_and_grapheme_reveal_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    image = storage / "assets" / "generated.png"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x284:r=1", "-frames:v", "1", "-y", str(image)], check=True, capture_output=True, timeout=30)
+    image_id = uuid4()
+    manifest = json.loads(json.dumps(FIXTURE))
+    manifest["schemaVersion"] = 2
+    manifest["composition"]["durationFrames"] = 120
+    manifest["composition"]["backgroundColor"] = "#102030"
+    manifest["tracks"][0]["durationFrames"] = 120
+    manifest["tracks"][0]["content"] = "नमस्ते दुनिया\nଓଡ଼ିଆ ଭାଷା"
+    manifest["tracks"][0]["animation"] = "line-reveal"
+    manifest["tracks"].append({"id": str(uuid4()), "type": "image", "zIndex": 0, "startFrame": 30, "durationFrames": 90, "assetId": str(image_id), "sourceStartFrame": 0, "fit": "cover", "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0}, "effects": [{"type": "pan-zoom", "amount": 0.4}, {"type": "vignette", "amount": 0.5}, {"type": "fade", "amount": 0.5}]})
+    request = RenderRequest(manifest=validate_manifest(manifest), resolvedAssets={image_id: {"relativePath": "assets/generated.png", "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}})
+    result = render(uuid4(), request, lambda _state, _value: None, threading.Event())
+    assert validate_output(storage / result["relativePath"], 360, 640, 30, 120, False)["frames"] == 120
+    manifest["schemaVersion"] = 1
+    with pytest.raises(ValueError):
+        validate_manifest(manifest)
+
+
+def test_v2_effects_require_explicit_amounts() -> None:
+    manifest = json.loads(json.dumps(FIXTURE))
+    manifest["schemaVersion"] = 2
+    manifest["tracks"].append({"id": str(uuid4()), "type": "image", "zIndex": 1, "startFrame": 0, "durationFrames": 120, "assetId": str(uuid4()), "sourceStartFrame": 0, "fit": "cover", "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0}, "effects": [{"type": "vignette"}]})
+    with pytest.raises(ValueError):
+        validate_manifest(manifest)
+
+
+def test_optional_piper_reports_unavailable_provider_and_clear_synthesis_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    monkeypatch.setenv("INTERNAL_API_TOKEN", "v" * 48)
+    monkeypatch.setenv("PIPER_EXECUTABLE", str(tmp_path / "missing-piper.exe"))
+    headers = {"Authorization": f"Bearer {'v' * 48}"}
+    with TestClient(app) as client:
+        unauthorized = client.get("/internal/audio/voices")
+        assert unauthorized.status_code == 401
+        voices = client.get("/internal/audio/voices?language=hi_IN", headers=headers)
+        assert voices.status_code == 200
+        assert voices.json()["available"] is False
+        assert voices.json()["voices"] == []
+        response = client.post(
+            "/internal/audio/speech",
+            json={"voiceId": "missing", "text": "नमस्ते", "language": "hi_IN"},
+            headers=headers,
+        )
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "TTS_UNAVAILABLE"
+        assert "Piper is not installed" in response.json()["detail"]["message"]
+
+
+def test_piper_voice_discovery_filters_declared_language_and_reports_license(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reelforge_worker.audio_studio import discover_voices
+
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    voices = storage / "voices"
+    voices.mkdir()
+    model = voices / "fixture-hi.onnx"
+    model.write_bytes(b"test catalog model marker")
+    model.with_suffix(".onnx.json").write_text(
+        json.dumps({"language": {"code": "hi_IN", "name_native": "Hindi"}, "license": "Fixture license"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIPER_EXECUTABLE", sys.executable)
+    hindi = discover_voices("hi-IN")
+    assert hindi["available"] is True
+    assert hindi["voices"] == [
+        {
+            "id": "fixture-hi",
+            "name": "Hindi",
+            "languages": ["hi_IN"],
+            "license": "Fixture license",
+            "provider": "Piper",
+        }
+    ]
+    assert discover_voices("or_IN")["voices"] == []
 
 
 def test_asset_path_blocks_absolute_drive_and_traversal(tmp_path: Path) -> None:

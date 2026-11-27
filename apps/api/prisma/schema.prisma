@@ -131,3 +131,41 @@ model AssetUsage {
   @@id([assetId, projectVersionId])
   @@index([projectVersionId])
 }
+
+model Template {
+  id        String   @id @default(uuid())
+  slug      String   @unique
+  name      String
+  version   Int
+  variables String
+  design    String
+  createdAt DateTime @default(now())
+}
+
+model BrandProfile {
+  id               String   @id @default(uuid())
+  name             String
+  version          Int      @default(1)
+  primaryColor     String
+  accentColor      String
+  fontAssetId      String?
+  watermarkText    String?
+  watermarkEnabled Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+model ContentIdea {
+  id          String   @id @default(uuid())
+  provider    String
+  topic       String
+  language    String
+  hook        String
+  scenes      String
+  caption     String
+  hashtags    String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([updatedAt])
+}

@@ -28,7 +28,7 @@ $storage = Join-Path $repoRoot 'storage'
 $envLines = Get-Content '.env'
 $envLines = $envLines | ForEach-Object { if ($_ -match '^STORAGE_ROOT=') { "STORAGE_ROOT=$storage" } else { $_ } }
 Set-Content -Path '.env' -Value $envLines -Encoding utf8
-foreach ($folder in @('database','assets','fonts','jobs','exports','cache','temp','logs','pids')) { New-Item -ItemType Directory -Force -Path (Join-Path $storage $folder) | Out-Null }
+foreach ($folder in @('database','assets','fonts','voices','jobs','exports','cache','temp','logs','pids')) { New-Item -ItemType Directory -Force -Path (Join-Path $storage $folder) | Out-Null }
 corepack.cmd pnpm install --frozen-lockfile
 if ($LASTEXITCODE -ne 0) { throw 'pnpm dependency installation failed.' }
 uv sync --directory 'services/media-engine'

@@ -549,6 +549,38 @@
   background: linear-gradient(90deg, #614267, #483451);
   border-color: #9565a0;
 }
+.audio-script-tools {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #34384b;
+  border-radius: 8px;
+  background: #1b1e29;
+}
+.audio-script-tools summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.audio-script-tools label {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+}
+.audio-script-tools textarea,
+.audio-script-tools select {
+  width: 100%;
+  min-height: 36px;
+}
+.audio-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.audio-check input {
+  width: 16px;
+  height: 16px;
+}
 .clip-block.clip-text {
   background: linear-gradient(90deg, #61532f, #473d27);
   border-color: #9e8245;

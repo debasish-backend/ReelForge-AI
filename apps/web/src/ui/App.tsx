@@ -5,6 +5,9 @@ import { io } from "socket.io-client";
 import type { HealthResponse } from "@reelforge/shared-types";
 import type { EditorManifest } from "./editor-model";
 import { VisualEditor } from "./VisualEditor";
+import { TemplateGallery } from "./TemplateGallery";
+import { DiscoveryStudio } from "./DiscoveryStudio";
+import "./discovery.css";
 
 const API_ORIGIN = "http://127.0.0.1:3000";
 const API_BASE = `${API_ORIGIN}/api/v1`;
@@ -145,13 +148,14 @@ function useRoute() {
   return {
     projectId: readProjectId(pathname),
     isRenderQueue: pathname === "/renders",
+    isDiscovery: pathname === "/discover",
     navigate,
   };
 }
 
 export function App() {
   const queryClient = useQueryClient();
-  const { projectId, isRenderQueue, navigate } = useRoute();
+  const { projectId, isRenderQueue, isDiscovery, navigate } = useRoute();
   const health = useQuery({
     queryKey: ["health"],
     queryFn: () => api<HealthResponse>("/health"),
@@ -177,7 +181,7 @@ export function App() {
           <i /> LOCAL STUDIO
         </span>
         <span className="topbar-spacer" />
-        {(projectId || isRenderQueue) && (
+        {(projectId || isRenderQueue || isDiscovery) && (
           <button className="quiet-button" onClick={() => navigate("/")}>
             Library
           </button>
@@ -189,12 +193,21 @@ export function App() {
         >
           Render queue
         </button>
+        <button
+          className="quiet-button"
+          onClick={() => navigate("/discover")}
+          aria-current={isDiscovery ? "page" : undefined}
+        >
+          Ideas & stock
+        </button>
         <span className="avatar" aria-hidden="true">
           S
         </span>
       </header>
 
-      {isRenderQueue ? (
+      {isDiscovery ? (
+        <DiscoveryStudio onBack={() => navigate("/")} />
+      ) : isRenderQueue ? (
         <RenderQueueScreen />
       ) : projectId ? (
         <ProjectScreen
@@ -412,6 +425,8 @@ function LibraryScreen({
           </div>
         )}
       </section>
+
+      <TemplateGallery onOpenProject={onOpenProject} />
 
       <section className="library-section" id="asset-library">
         <div className="section-heading media-heading">
@@ -859,6 +874,9 @@ function ProjectScreen({
           }
           onSaved={onSaved}
           onQueue={(profile) => queueRender.mutate(profile)}
+          onAssetsChanged={() =>
+            void queryClient.invalidateQueries({ queryKey: ["assets"] })
+          }
         />
       )}
       {assets.data && (

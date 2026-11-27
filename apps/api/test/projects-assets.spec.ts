@@ -1,13 +1,14 @@
 import { Test } from "@nestjs/testing";
 import type { INestApplication } from "@nestjs/common";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { AppModule } from "../src/app.module";
 import { ApiExceptionFilter } from "../src/api-exception.filter";
+import { DatabaseService } from "../src/database.service";
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(__dirname, "../../..");
@@ -25,7 +26,61 @@ const originalEnvironment = {
 let application: INestApplication;
 let baseUrl: string;
 
-jest.setTimeout(180_000);
+jest.setTimeout(360_000);
+
+async function renderCli(
+  manifest: unknown,
+  assetId: string,
+  relativePath: string,
+  checksum: string,
+  extraAssets: Record<string, { relativePath: string; sha256: string }> = {},
+) {
+  const jobId = randomUUID();
+  const args = [
+    "run",
+    "--directory",
+    "services/media-engine",
+    "python",
+    "-m",
+    "reelforge_worker.cli",
+    "render",
+    "--job-id",
+    jobId,
+  ];
+  const child = spawn("uv", args, {
+    cwd: repositoryRoot,
+    env: {
+      ...process.env,
+      UV_CACHE_DIR: resolve(repositoryRoot, ".cache/uv"),
+    },
+    windowsHide: true,
+  });
+  let output = "";
+  let errors = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString();
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    errors += chunk.toString();
+  });
+  child.stdin.end(
+    JSON.stringify({
+      manifest,
+      resolvedAssets: {
+        [assetId]: { relativePath, sha256: checksum },
+        ...extraAssets,
+      },
+      profile: "preview",
+    }),
+  );
+  const code = await new Promise<number | null>((resolveExit, reject) => {
+    child.on("error", reject);
+    child.on("close", resolveExit);
+  });
+  if (code !== 0) throw new Error(`Template render failed: ${errors}`);
+  const result = JSON.parse(output) as { relativePath: string };
+  expect(existsSync(resolve(storageRoot, result.relativePath))).toBe(true);
+}
 
 async function openApplication(): Promise<void> {
   const module = await Test.createTestingModule({
@@ -121,6 +176,57 @@ afterAll(async () => {
 });
 
 describe("projects and local media library integration", () => {
+  it("creates, edits, lists and deletes an offline manual content idea", async () => {
+    const created = await jsonRequest("/content/ideas", "POST", {
+      topic: "quiet evening",
+      language: "Odia",
+      hook: "A pause before the day ends",
+      scenes: [
+        {
+          durationSeconds: 5,
+          text: "ଆଜିର ଶେଷ ଆଲୋକ",
+          visualKeywords: ["evening", "window"],
+        },
+      ],
+      caption: "Take a breath.",
+      hashtags: ["#evening", "#Odia"],
+    });
+    expect(created.response.status).toBe(201);
+    expect(created.value.provider).toBe("manual");
+    expect(created.value.scenes).toEqual([
+      {
+        durationSeconds: 5,
+        text: "ଆଜିର ଶେଷ ଆଲୋକ",
+        visualKeywords: ["evening", "window"],
+      },
+    ]);
+    const id = created.value.id as string;
+    const updated = await jsonRequest(`/content/ideas/${id}`, "PATCH", {
+      topic: "quiet evening",
+      language: "Odia",
+      hook: "Keep one minute for yourself",
+      scenes: [
+        {
+          durationSeconds: 5,
+          text: "ଆଜିର ଶେଷ ଆଲୋକ",
+          visualKeywords: ["evening", "window"],
+        },
+      ],
+      caption: "Take a breath.",
+      hashtags: ["#evening", "#Odia"],
+    });
+    expect(updated.response.status).toBe(200);
+    expect(updated.value.hook).toBe("Keep one minute for yourself");
+    const saved = await jsonRequest("/content/ideas");
+    expect(saved.value).toEqual([
+      expect.objectContaining({ id, provider: "manual" }),
+    ]);
+    const removed = await jsonRequest(`/content/ideas/${id}`, "DELETE");
+    expect(removed.value.deleted).toBe(true);
+    const missing = await jsonRequest(`/content/ideas/${id}`);
+    expect(missing.response.status).toBe(404);
+  });
+
   it("imports probed media, serves ranges, snapshots project assets and reopens SQLite state", async () => {
     const fixtureDir = resolve(tempRoot, "fixtures");
     await mkdir(fixtureDir, { recursive: true });
@@ -405,5 +511,177 @@ describe("projects and local media library integration", () => {
     const nowUnusedDelete = await jsonRequest(`/assets/${videoId}`, "DELETE");
     expect(nowUnusedDelete.response.status).toBe(200);
     expect(image.id).toBeTruthy();
+  });
+  it("duplicates all six templates, renders each with generated media, and snapshots brand versions", async () => {
+    await copyFile(
+      resolve(repositoryRoot, "storage/fonts/NotoSans-ReelForge.ttf"),
+      resolve(storageRoot, "fonts/NotoSans-ReelForge.ttf"),
+    );
+    const fixture = resolve(tempRoot, "templates-fixture.png");
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=160x284:r=1",
+        "-frames:v",
+        "1",
+        "-y",
+        fixture,
+      ],
+      { windowsHide: true, timeout: 30_000 },
+    );
+    const image = await upload(
+      "image",
+      "generated-template-fixture.png",
+      await readFile(fixture),
+      { license: "Generated fixture" },
+    );
+    expect(image.response.status).toBe(201);
+    const assetId = (image.value.asset as { id: string }).id;
+    const asset = await application
+      .get(DatabaseService)
+      .asset.findUniqueOrThrow({ where: { id: assetId } });
+    const fontUpload = await upload(
+      "font",
+      "generated-brand-font.ttf",
+      await readFile(resolve(storageRoot, "fonts/NotoSans-ReelForge.ttf")),
+      { license: "SIL Open Font License fixture" },
+    );
+    expect(fontUpload.response.status).toBe(201);
+    const fontAssetId = (fontUpload.value.asset as { id: string }).id;
+    const fontAsset = await application
+      .get(DatabaseService)
+      .asset.findUniqueOrThrow({ where: { id: fontAssetId } });
+    const brandInput = {
+      name: "Fixture Brand",
+      primaryColor: "#ffffff",
+      accentColor: "#aabbcc",
+      fontAssetId,
+      watermarkText: "Fixture mark",
+      watermarkEnabled: true,
+    };
+    const firstBrand = await jsonRequest("/brand-profiles", "POST", brandInput);
+    expect(firstBrand.response.status).toBe(201);
+    const brandId = firstBrand.value.id as string;
+    const protectedFont = await jsonRequest(`/assets/${fontAssetId}`, "DELETE");
+    expect(protectedFont.response.status).toBe(409);
+    const catalog = await jsonRequest("/templates");
+    expect(catalog.response.status).toBe(200);
+    const templates = catalog.value as unknown as Array<{
+      slug: string;
+      version: number;
+      design: { title: string; subtitle: string };
+    }>;
+    expect(templates).toHaveLength(6);
+    const projects: Record<string, unknown>[] = [];
+    for (const template of templates) {
+      const made = await jsonRequest(
+        `/templates/${template.slug}/instantiate`,
+        "POST",
+        {
+          name: `Fixture ${template.slug}`,
+          title: template.design.title,
+          subtitle: template.design.subtitle,
+          visualAssetId: assetId,
+          brandProfileId: brandId,
+          templateVersion: template.version,
+        },
+      );
+      expect(made.response.status).toBe(201);
+      const project = made.value;
+      projects.push(project);
+      const version = project.latestVersion as {
+        manifest: {
+          schemaVersion: number;
+          tracks: Array<{
+            effects?: Array<{ type: string }>;
+            fontAssetId?: string | null;
+          }>;
+        };
+      };
+      expect(version.manifest.schemaVersion).toBe(2);
+      expect(
+        version.manifest.tracks.some((track) => track.effects?.length),
+      ).toBe(true);
+      expect(
+        version.manifest.tracks.some(
+          (track) => track.fontAssetId === fontAssetId,
+        ),
+      ).toBe(true);
+      await renderCli(
+        version.manifest,
+        assetId,
+        asset.storagePath,
+        asset.checksum,
+        {
+          [fontAssetId]: {
+            relativePath: fontAsset.storagePath,
+            sha256: fontAsset.checksum,
+          },
+        },
+      );
+    }
+    const changed = await jsonRequest(`/brand-profiles/${brandId}`, "PATCH", {
+      ...brandInput,
+      primaryColor: "#ff0000",
+      watermarkText: "New mark",
+    });
+    expect(changed.response.status).toBe(200);
+    expect(changed.value.version).toBe(2);
+    const first = projects[0] as {
+      latestVersion: {
+        manifest: { tracks: Array<{ content?: string; color?: string }> };
+      };
+    };
+    expect(
+      first.latestVersion.manifest.tracks.some(
+        (track) => track.content === "Fixture mark",
+      ),
+    ).toBe(true);
+    const template = templates[0]!;
+    const next = await jsonRequest(
+      `/templates/${template.slug}/instantiate`,
+      "POST",
+      {
+        name: "Updated brand copy",
+        title: template.design.title,
+        subtitle: template.design.subtitle,
+        visualAssetId: assetId,
+        brandProfileId: brandId,
+        templateVersion: template.version,
+      },
+    );
+    expect(next.response.status).toBe(201);
+    const nextManifest = (
+      next.value.latestVersion as {
+        manifest: { tracks: Array<{ content?: string; color?: string }> };
+      }
+    ).manifest;
+    expect(
+      nextManifest.tracks.some((track) => track.content === "New mark"),
+    ).toBe(true);
+    expect(
+      first.latestVersion.manifest.tracks.some(
+        (track) => track.content === "New mark",
+      ),
+    ).toBe(false);
+    const invalidManifest = structuredClone(nextManifest) as Record<
+      string,
+      any
+    >;
+    invalidManifest.tracks[0].effects = [
+      { type: "unsupported-effect", amount: 0.5 },
+    ];
+    const rejected = await jsonRequest(
+      `/projects/${next.value.id as string}/versions`,
+      "POST",
+      { manifest: invalidManifest, expectedLatestVersion: 1 },
+    );
+    expect(rejected.response.status).toBe(400);
   });
 });

@@ -1,0 +1,400 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reelforge.local/schemas/render-manifest-v2.json",
+  "title": "ReelForge Render Manifest v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "projectId", "composition", "tracks", "export"],
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "projectId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "composition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "fps", "durationFrames"],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 144,
+          "maximum": 2160
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 3840
+        },
+        "fps": {
+          "type": "integer",
+          "enum": [24, 25, 30, 50, 60]
+        },
+        "durationFrames": {
+          "type": "integer",
+          "minimum": 120,
+          "maximum": 1800
+        },
+        "backgroundColor": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        }
+      }
+    },
+    "tracks": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/track"
+      }
+    },
+    "export": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "videoCodec", "pixelFormat", "faststart"],
+      "properties": {
+        "format": {
+          "const": "mp4"
+        },
+        "videoCodec": {
+          "const": "libx264"
+        },
+        "pixelFormat": {
+          "const": "yuv420p"
+        },
+        "faststart": {
+          "const": true
+        },
+        "audioCodec": {
+          "const": "aac"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "trackBase": {
+      "type": "object",
+      "required": ["id", "type", "zIndex", "startFrame", "durationFrames"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "zIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 63
+        },
+        "startFrame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "durationFrames": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "track": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/trackBase"
+            },
+            {
+              "type": "object",
+              "unevaluatedProperties": false,
+              "required": [
+                "type",
+                "assetId",
+                "sourceStartFrame",
+                "fit",
+                "transform",
+                "effects"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "type": {
+                  "enum": ["video", "image"]
+                },
+                "zIndex": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 63
+                },
+                "startFrame": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "durationFrames": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "assetId": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "sourceStartFrame": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "fit": {
+                  "enum": ["cover", "contain"]
+                },
+                "transform": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["x", "y", "scale", "rotation"],
+                  "properties": {
+                    "x": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    },
+                    "y": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    },
+                    "scale": {
+                      "type": "number",
+                      "minimum": 0.1,
+                      "maximum": 4
+                    },
+                    "rotation": {
+                      "type": "number",
+                      "minimum": -180,
+                      "maximum": 180
+                    }
+                  }
+                },
+                "effects": {
+                  "type": "array",
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "amount"],
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "brightness",
+                          "contrast",
+                          "saturation",
+                          "vignette",
+                          "pan-zoom",
+                          "fade"
+                        ]
+                      },
+                      "amount": {
+                        "type": "number",
+                        "minimum": -1,
+                        "maximum": 1
+                      }
+                    },
+                    "allOf": [
+                      {
+                        "if": {
+                          "properties": {
+                            "type": {
+                              "enum": ["vignette", "pan-zoom", "fade"]
+                            }
+                          }
+                        },
+                        "then": {
+                          "properties": {
+                            "amount": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/trackBase"
+            },
+            {
+              "type": "object",
+              "unevaluatedProperties": false,
+              "required": [
+                "type",
+                "content",
+                "fontAssetId",
+                "fontSize",
+                "color",
+                "alignment",
+                "position",
+                "maxWidth",
+                "animation"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "type": {
+                  "const": "text"
+                },
+                "zIndex": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 63
+                },
+                "startFrame": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "durationFrames": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "content": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "caption": {
+                  "type": "boolean"
+                },
+                "fontAssetId": {
+                  "type": ["string", "null"],
+                  "format": "uuid"
+                },
+                "fontSize": {
+                  "type": "integer",
+                  "minimum": 8,
+                  "maximum": 240
+                },
+                "color": {
+                  "type": "string",
+                  "pattern": "^#[0-9a-fA-F]{6}$"
+                },
+                "alignment": {
+                  "enum": ["left", "center", "right"]
+                },
+                "position": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["x", "y"],
+                  "properties": {
+                    "x": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "y": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  }
+                },
+                "maxWidth": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                },
+                "animation": {
+                  "enum": [
+                    "none",
+                    "fade-in",
+                    "pop",
+                    "word-reveal",
+                    "line-reveal"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/trackBase"
+            },
+            {
+              "type": "object",
+              "unevaluatedProperties": false,
+              "required": [
+                "type",
+                "assetId",
+                "sourceStartFrame",
+                "gain",
+                "fadeInFrames",
+                "fadeOutFrames"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "type": {
+                  "const": "audio"
+                },
+                "zIndex": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 63
+                },
+                "startFrame": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "durationFrames": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "assetId": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "sourceStartFrame": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "gain": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 4
+                },
+                "fadeInFrames": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "fadeOutFrames": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "loop": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "enum": ["music", "narration", "effect"]
+                },
+                "ducking": {
+                  "type": "boolean"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
