@@ -110,6 +110,215 @@ describe("ReelForge library and projects", () => {
     expect(screen.getByText("Media library")).toBeTruthy();
   });
 
+  it("opens the Batch studio from the main navigation", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        const result = url.pathname.endsWith("/health")
+          ? { status: "ok", service: "api" }
+          : url.pathname.endsWith("/batches") ||
+              url.pathname.endsWith("/projects") ||
+              url.pathname.endsWith("/assets")
+            ? url.pathname.endsWith("/batches")
+              ? []
+              : { items: [], total: 0, page: 1, pageSize: 24 }
+            : [];
+        return { ok: true, json: async () => result };
+      }),
+    );
+    renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Batch studio" }));
+    expect(await screen.findByText("Build reels in batches")).toBeTruthy();
+    expect(screen.getByText("Saved batches")).toBeTruthy();
+  });
+
+  it("opens the weekly planner and saves a manual platform draft without posting", async () => {
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+    const entry = {
+      id: "018f7f5a-3b2c-7abc-8def-0123456789ab",
+      title: "Monday reflection",
+      platform: "instagram",
+      status: "DRAFT",
+      scheduledAt: "2026-11-23T12:00:00.000Z",
+      caption: "One useful pause.",
+      hashtags: ["#focus"],
+      renderJobId: null,
+      coverAssetId: null,
+      render: null,
+      cover: null,
+      publishedUrl: null,
+      publishedAt: null,
+      analytics: null,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        calls.push({
+          path: url.pathname.replace("/api/v1", ""),
+          method,
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        let result: unknown = [];
+        if (url.pathname.endsWith("/health")) result = { status: "ok" };
+        else if (url.pathname.endsWith("/planner/calendar") && method === "GET")
+          result = {
+            items: calls.some(
+              (call) =>
+                call.method === "POST" && call.path === "/planner/calendar",
+            )
+              ? [entry]
+              : [],
+          };
+        else if (
+          url.pathname.endsWith("/planner/calendar") &&
+          method === "POST"
+        )
+          result = entry;
+        else if (url.pathname.endsWith("/planner/exports")) result = [];
+        else if (url.pathname.endsWith("/planner/analytics")) {
+          const metric = {
+            value: null,
+            knownEntries: 0,
+            totalEntries: 0,
+            complete: false,
+          };
+          result = {
+            publishedEntries: 0,
+            metrics: {
+              reach: metric,
+              watchTimeSeconds: metric,
+              saves: metric,
+              shares: metric,
+              followersGained: metric,
+            },
+            followerConversionRatePercent: {
+              value: null,
+              eligibleEntries: 0,
+              totalEntries: 0,
+            },
+          };
+        } else if (url.pathname.endsWith("/assets")) result = { items: [] };
+        return { ok: true, status: 200, json: async () => result };
+      }),
+    );
+    renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Content planner" }));
+    expect(await screen.findByText("Weekly calendar")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Manual publishing only. ReelForge does not post to social platforms.",
+      ),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Post title"), {
+      target: { value: "Monday reflection" },
+    });
+    fireEvent.change(screen.getByLabelText("Platform caption"), {
+      target: { value: "One useful pause." },
+    });
+    fireEvent.change(screen.getByPlaceholderText("#reels #story"), {
+      target: { value: "#focus" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (call) => call.path === "/planner/calendar" && call.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const createRequest = JSON.parse(
+      calls.find(
+        (call) => call.path === "/planner/calendar" && call.method === "POST",
+      )!.body!,
+    );
+    expect(createRequest).toMatchObject({
+      title: "Monday reflection",
+      platform: "instagram",
+      caption: "One useful pause.",
+      hashtags: ["#focus"],
+    });
+    expect(createRequest).not.toHaveProperty("status");
+    expect(
+      calls.some(
+        (call) => call.method === "POST" && call.path.includes("publish"),
+      ),
+    ).toBe(false);
+  });
+
+  it("shows encoder and storage diagnostics and runs only the requested cleanup", async () => {
+    const calls: Array<{ path: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        calls.push({ path: url.pathname, method });
+        const body = url.pathname.endsWith("/health")
+          ? { status: "ok", service: "api" }
+          : url.pathname.endsWith("/diagnostics/cleanup")
+            ? { removedEntries: 2, removedProxyFiles: 1 }
+            : {
+                appVersion: "0.1.0",
+                nodeVersion: "v24.11.0",
+                platform: "win32",
+                storage: { totalBytes: 10_000_000, freeBytes: 5_000_000 },
+                database: { connected: true, fileBytes: 1000 },
+                queue: { completed: 2 },
+                assetCount: 3,
+                proxyCache: { fileCount: 1, bytes: 2000 },
+                worker: {
+                  available: true,
+                  textShapingReady: true,
+                  ffmpeg: {
+                    version: "FFmpeg smoke fixture",
+                    selected: "h264_qsv",
+                    fallbackReason: null,
+                    encoders: {
+                      h264_qsv: { listed: true, smokeTest: true },
+                      libx264: { listed: true, smokeTest: true },
+                    },
+                    ffprobeAvailable: true,
+                  },
+                },
+              };
+        return { ok: true, status: 200, json: async () => body };
+      }),
+    );
+    renderApp();
+
+    fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
+    expect(
+      await screen.findByRole("heading", { name: "Diagnostics" }),
+    ).toBeTruthy();
+    expect(await screen.findByText("h264_qsv")).toBeTruthy();
+    expect(screen.getByText("CPU libx264: ready")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Run safe cleanup" }));
+    expect(
+      await screen.findByText(
+        "Cleanup removed 2 stale render files and 1 unused proxies.",
+      ),
+    ).toBeTruthy();
+    expect(
+      calls.some(
+        (call) =>
+          call.path.endsWith("/diagnostics/cleanup") && call.method === "POST",
+      ),
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Restore backup",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+  });
+
   it("creates a project and exposes a seekable video preview in the project screen", async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const fetchMock = vi.fn(

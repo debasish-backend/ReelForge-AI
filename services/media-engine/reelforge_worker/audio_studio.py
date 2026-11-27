@@ -131,9 +131,7 @@ def _voice_by_id(voice_id: str) -> Voice:
     if not catalog["available"]:
         raise VoiceError("TTS_UNAVAILABLE", str(catalog["message"]), 503)
     available_ids = {
-        str(item["id"])
-        for item in catalog["voices"]
-        if isinstance(item, dict) and "id" in item
+        str(item["id"]) for item in catalog["voices"] if isinstance(item, dict) and "id" in item
     }
     if voice_id not in available_ids:
         raise VoiceError("VOICE_UNAVAILABLE", "The selected local Piper voice is unavailable", 404)
@@ -195,9 +193,13 @@ def synthesize(request: SpeechRequest) -> bytes:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired as error:
-            raise VoiceError("TTS_TIMEOUT", "Local narration exceeded the 120 second limit", 422) from error
+            raise VoiceError(
+                "TTS_TIMEOUT", "Local narration exceeded the 120 second limit", 422
+            ) from error
         except OSError as error:
-            raise VoiceError("TTS_UNAVAILABLE", "Could not start the configured Piper executable", 503) from error
+            raise VoiceError(
+                "TTS_UNAVAILABLE", "Could not start the configured Piper executable", 503
+            ) from error
         if process.returncode != 0 or not output.is_file():
             raise VoiceError("TTS_FAILED", "Piper could not synthesize narration from this text")
         if output.stat().st_size > MAX_TTS_BYTES:
@@ -229,6 +231,14 @@ def synthesize(request: SpeechRequest) -> bytes:
                 or not 0 < duration <= TTS_TIMEOUT_SECONDS
             ):
                 raise ValueError("Audio output does not contain one bounded audio stream")
-        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError, ValueError) as error:
-            raise VoiceError("TTS_OUTPUT_INVALID", "Piper did not produce valid bounded audio") from error
+        except (
+            OSError,
+            subprocess.TimeoutExpired,
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            raise VoiceError(
+                "TTS_OUTPUT_INVALID", "Piper did not produce valid bounded audio"
+            ) from error
         return output.read_bytes()

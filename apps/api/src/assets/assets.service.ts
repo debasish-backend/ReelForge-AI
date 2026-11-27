@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
   OnModuleInit,
@@ -10,8 +12,17 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, open, realpath, rename, rm } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import {
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  statfs,
+} from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -23,6 +34,7 @@ import {
 } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { Logger } from "@nestjs/common";
 import type { IncomingMessage } from "node:http";
 import { DatabaseService } from "../database.service";
 import {
@@ -37,6 +49,10 @@ import {
 const execFileAsync = promisify(execFile);
 const MAX_PROBE_OUTPUT = 2 * 1024 * 1024;
 const THUMBNAIL_DIR = "assets/thumbnails";
+const PROXY_DIR = "cache/proxies";
+const MIN_UPLOAD_RESERVE_BYTES = 32 * 1024 * 1024;
+const MAX_PROXY_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_PROXY_CACHE_FILES = 500;
 
 function badUpload(code: string, message: string, status = 415): Error {
   const body = { code, message };
@@ -155,6 +171,8 @@ function safeMetadata(
 
 @Injectable()
 export class AssetsService implements OnModuleInit {
+  private readonly logger = new Logger(AssetsService.name);
+  private readonly proxyJobs = new Map<string, Promise<boolean>>();
   private readonly root: string;
 
   constructor(
@@ -173,6 +191,7 @@ export class AssetsService implements OnModuleInit {
       mkdir(resolve(this.root, "assets", "thumbnails"), { recursive: true }),
       mkdir(resolve(this.root, "fonts"), { recursive: true }),
       mkdir(resolve(this.root, "temp"), { recursive: true }),
+      mkdir(resolve(this.root, "cache", "proxies"), { recursive: true }),
     ]);
   }
 
@@ -213,6 +232,7 @@ export class AssetsService implements OnModuleInit {
         `File exceeds the ${Math.floor(maximum / 1024 / 1024)} MiB ${kind} limit`,
         413,
       );
+    await this.ensureUploadSpace(Math.min(declaredLength || 0, maximum));
     const license = this.optionalText(options.license, "license", 500);
     const source = this.optionalText(options.source, "source", 2000);
     const id = randomUUID();
@@ -233,12 +253,19 @@ export class AssetsService implements OnModuleInit {
             413,
           );
         }
+        if (sizeBytes % (8 * 1024 * 1024) < chunk.length)
+          await this.ensureUploadSpace(0);
         await file.writeFile(chunk);
       }
       await file.sync();
     } catch (error) {
       await file.close();
       await rm(temporary, { force: true });
+      if ((error as NodeJS.ErrnoException).code === "ENOSPC")
+        throw new PayloadTooLargeException({
+          code: "DISK_SPACE_LOW",
+          message: "Free disk space ran out while importing this asset",
+        });
       throw error;
     }
     await file.close();
@@ -259,6 +286,7 @@ export class AssetsService implements OnModuleInit {
         await rm(temporary, { force: true });
         return { asset: this.serialize(existing), deduplicated: true };
       }
+      if (kind === "video") await this.makeVideoProxy(temporary, checksum);
       const thumbnailTemporary =
         kind === "font"
           ? undefined
@@ -432,20 +460,23 @@ export class AssetsService implements OnModuleInit {
         code: "ASSET_NOT_FOUND",
         message: "Asset was not found",
       });
-    const [usages, renderUsages, brandUsages] = await Promise.all([
-      this.database.assetUsage.count({ where: { assetId } }),
-      this.database.renderJobAsset.count({ where: { assetId } }),
-      this.database.brandProfile.count({ where: { fontAssetId: assetId } }),
-    ]);
-    if (usages || renderUsages || brandUsages) {
+    const [usages, renderUsages, brandUsages, calendarCoverUsages] =
+      await Promise.all([
+        this.database.assetUsage.count({ where: { assetId } }),
+        this.database.renderJobAsset.count({ where: { assetId } }),
+        this.database.brandProfile.count({ where: { fontAssetId: assetId } }),
+        this.database.calendarEntry.count({ where: { coverAssetId: assetId } }),
+      ]);
+    if (usages || renderUsages || brandUsages || calendarCoverUsages) {
       throw new ConflictException({
         code: "ASSET_IN_USE",
         message:
-          "Asset is referenced by a project version, retryable render job or brand profile",
+          "Asset is referenced by a project version, retryable render job, brand profile or calendar cover",
         details: {
           versionReferences: usages,
           renderJobReferences: renderUsages,
           brandProfileReferences: brandUsages,
+          calendarCoverReferences: calendarCoverUsages,
         },
       });
     }
@@ -479,7 +510,7 @@ export class AssetsService implements OnModuleInit {
         throw new ConflictException({
           code: "ASSET_IN_USE",
           message:
-            "Asset became referenced by a project version, render job or brand profile",
+            "Asset became referenced by a project version, render job, brand profile or calendar cover",
         });
       }
       throw error;
@@ -487,7 +518,68 @@ export class AssetsService implements OnModuleInit {
     await Promise.all(
       tombstones.map((item) => rm(item.staged, { force: true })),
     );
+    if (/^[a-f0-9]{64}$/.test(asset.checksum))
+      await rm(resolve(this.root, PROXY_DIR, `${asset.checksum}.mp4`), {
+        force: true,
+      });
     return { deleted: true, id: assetId };
+  }
+
+  async resolveProxy(assetIdValue: string) {
+    const assetId = this.parseId(assetIdValue);
+    const asset = await this.database.asset.findUnique({
+      where: { id: assetId },
+    });
+    if (!asset)
+      throw new NotFoundException({
+        code: "ASSET_NOT_FOUND",
+        message: "Asset was not found",
+      });
+    if (asset.kind !== "video" || !/^[a-f0-9]{64}$/.test(asset.checksum))
+      throw new NotFoundException({
+        code: "PROXY_NOT_AVAILABLE",
+        message: "A video preview proxy is not available for this asset",
+      });
+    const relativePath = `${PROXY_DIR}/${asset.checksum}.mp4`;
+    try {
+      return { asset, path: await this.resolveContained(relativePath) };
+    } catch {
+      throw new NotFoundException({
+        code: "PROXY_NOT_AVAILABLE",
+        message:
+          "This asset has no cached video proxy; use the original media preview",
+      });
+    }
+  }
+
+  async cleanupDerivedFiles(olderThanMs = 24 * 60 * 60 * 1000) {
+    const directory = resolve(this.root, PROXY_DIR);
+    await mkdir(directory, { recursive: true });
+    const proxyFiles = (await readdir(directory, { withFileTypes: true }))
+      .filter((file) => file.isFile() && /^[a-f0-9]{64}\.mp4$/.test(file.name))
+      .slice(0, 500);
+    const candidateChecksums = proxyFiles.map((file) => file.name.slice(0, 64));
+    const knownChecksums = new Set(
+      (
+        await this.database.asset.findMany({
+          where: { checksum: { in: candidateChecksums } },
+          select: { checksum: true },
+        })
+      ).map((asset) => asset.checksum),
+    );
+    const cutoff = Date.now() - olderThanMs;
+    let removed = 0;
+    for (const file of proxyFiles) {
+      const checksum = file.name.slice(0, 64);
+      if (knownChecksums.has(checksum)) continue;
+      const path = resolve(directory, file.name);
+      const info = await stat(path);
+      if (info.mtimeMs >= cutoff) continue;
+      await rm(path, { force: true });
+      removed += 1;
+    }
+    removed += await this.pruneProxyCache();
+    return { removedProxyFiles: removed };
   }
 
   private async probeMedia(
@@ -698,6 +790,133 @@ export class AssetsService implements OnModuleInit {
     return target;
   }
 
+  private async makeVideoProxy(
+    path: string,
+    checksum: string,
+  ): Promise<boolean> {
+    const destination = resolve(this.root, PROXY_DIR, `${checksum}.mp4`);
+    if (existsSync(destination)) return true;
+    const existing = this.proxyJobs.get(checksum);
+    if (existing) return existing;
+    const task = (async () => {
+      const temporary = resolve(
+        this.root,
+        "temp",
+        `proxy-${checksum}-${randomUUID()}.part.mp4`,
+      );
+      try {
+        await this.ensureUploadSpace(0);
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-vf",
+            "fps=30,scale=360:640:force_original_aspect_ratio=decrease,pad=360:640:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "30",
+            "-maxrate",
+            "900k",
+            "-bufsize",
+            "1800k",
+            "-threads:v",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-y",
+            temporary,
+          ],
+          { windowsHide: true, timeout: 120_000, maxBuffer: 512 * 1024 },
+        );
+        if (!existsSync(temporary))
+          throw new Error("Proxy output was not created");
+        await rename(temporary, destination);
+        await this.pruneProxyCache(checksum);
+        return true;
+      } catch (error) {
+        await rm(temporary, { force: true });
+        this.logger.warn(
+          JSON.stringify({
+            event: "asset.proxy_unavailable",
+            checksumPrefix: checksum.slice(0, 12),
+            reason:
+              error instanceof Error &&
+              "code" in error &&
+              error.code === "ETIMEDOUT"
+                ? "timeout"
+                : "encode_failed",
+          }),
+        );
+        return false;
+      }
+    })();
+    this.proxyJobs.set(checksum, task);
+    try {
+      return await task;
+    } finally {
+      this.proxyJobs.delete(checksum);
+    }
+  }
+
+  private async ensureUploadSpace(incomingBytes: number): Promise<void> {
+    const usage = await statfs(this.root);
+    const freeBytes = Number(usage.bavail) * Number(usage.bsize);
+    if (freeBytes - incomingBytes < MIN_UPLOAD_RESERVE_BYTES)
+      throw new HttpException(
+        {
+          code: "DISK_SPACE_LOW",
+          message: "There is not enough free space to safely import this media",
+        },
+        HttpStatus.INSUFFICIENT_STORAGE,
+      );
+  }
+
+  private async pruneProxyCache(excludeChecksum?: string): Promise<number> {
+    const directory = resolve(this.root, PROXY_DIR);
+    const candidates: Array<{
+      path: string;
+      checksum: string;
+      size: number;
+      age: number;
+    }> = [];
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const matched = /^([a-f0-9]{64})\.mp4$/.exec(entry.name);
+      if (!entry.isFile() || !matched?.[1] || matched[1] === excludeChecksum)
+        continue;
+      const path = resolve(directory, entry.name);
+      const info = await stat(path);
+      candidates.push({
+        path,
+        checksum: matched[1],
+        size: info.size,
+        age: info.atimeMs || info.mtimeMs,
+      });
+    }
+    let totalBytes = candidates.reduce((sum, item) => sum + item.size, 0);
+    let count = candidates.length;
+    let removed = 0;
+    const maxFiles = MAX_PROXY_CACHE_FILES - (excludeChecksum ? 1 : 0);
+    candidates.sort((left, right) => left.age - right.age);
+    for (const item of candidates) {
+      if (totalBytes <= MAX_PROXY_CACHE_BYTES && count <= maxFiles) break;
+      await rm(item.path, { force: true });
+      totalBytes -= item.size;
+      count -= 1;
+      removed += 1;
+    }
+    return removed;
+  }
+
   private async checksum(path: string): Promise<string> {
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(path))
@@ -796,6 +1015,18 @@ export class AssetsService implements OnModuleInit {
         ? `/api/v1/assets/${asset.id}/thumbnail`
         : null,
       contentUrl: `/api/v1/assets/${asset.id}/content`,
+      proxyUrl:
+        asset.kind === "video" &&
+        /^[a-f0-9]{64}$/.test(asset.checksum) &&
+        existsSync(resolve(this.root, PROXY_DIR, `${asset.checksum}.mp4`))
+          ? `/api/v1/assets/${asset.id}/proxy`
+          : null,
+      proxyStatus:
+        asset.kind !== "video"
+          ? "not-applicable"
+          : existsSync(resolve(this.root, PROXY_DIR, `${asset.checksum}.mp4`))
+            ? "ready"
+            : "unavailable",
     };
   }
 }

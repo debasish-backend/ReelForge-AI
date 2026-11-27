@@ -16,13 +16,18 @@ jobs:
           cache: pnpm
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
       - run: pnpm install --frozen-lockfile
       - run: uv sync --locked --directory services/media-engine
+      - name: Install FFmpeg when missing
+        shell: pwsh
+        run: if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg --yes --no-progress }
       - run: uv run --directory services/media-engine python -m reelforge_worker.font_setup
       - run: pnpm build
       - run: pnpm typecheck
+      - run: pnpm lint
       - run: pnpm test
       - run: uv run --directory services/media-engine ruff check .
       - run: uv run --directory services/media-engine pytest -q
+      - run: pnpm test:e2e

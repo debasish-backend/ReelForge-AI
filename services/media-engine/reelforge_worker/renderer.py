@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import errno
 import os
 import queue
 import re
@@ -22,6 +23,12 @@ from fontTools.ttLib import TTFont
 
 from .models import AudioTrack, RenderManifest, RenderRequest, TextTrack, VisualTrack
 from .paths import AssetError, storage_root, verify_asset
+from .reliability import (
+    choose_encoder,
+    expected_free_bytes,
+    log_event,
+    resource_sampler,
+)
 
 Progress = Callable[[str, float], None]
 MAX_RENDER_SECONDS = 900
@@ -311,9 +318,7 @@ def validate_output(
         except (TypeError, ValueError, KeyError):
             raise RenderError("OUTPUT_INVALID", "Audio duration could not be verified")
         if abs(audio_duration - expected_duration) > (1 / fps):
-            raise RenderError(
-                "OUTPUT_INVALID", "Audio duration does not match the composition"
-            )
+            raise RenderError("OUTPUT_INVALID", "Audio duration does not match the composition")
         measured = subprocess.run(
             [
                 _which("ffmpeg"),
@@ -371,6 +376,21 @@ def render(
     _check_manifest(request.manifest)
     width, height, fps, frames = _target_dimensions(request)
     root = storage_root()
+    try:
+        free_bytes = shutil.disk_usage(root).free
+    except OSError as error:
+        raise RenderError("STORAGE_UNAVAILABLE", "Local render storage is unavailable") from error
+    required_bytes = expected_free_bytes(width, height, frames, fps)
+    if free_bytes < required_bytes:
+        raise RenderError(
+            "DISK_SPACE_LOW",
+            f"Rendering needs at least {required_bytes // (1024 * 1024)} MiB free; "
+            f"only {free_bytes // (1024 * 1024)} MiB is available",
+        )
+    try:
+        encoder = choose_encoder()
+    except RuntimeError as error:
+        raise RenderError("CODEC_MISSING", str(error)) from error
     workdir = root / "temp" / str(job_id)
     output_dir = root / "exports"
     workdir.mkdir(parents=True, exist_ok=False)
@@ -378,10 +398,33 @@ def render(
     output = output_dir / f"{job_id}.mp4"
     partial_output = output_dir / f".{job_id}.part.mp4"
     ffmpeg = _which("ffmpeg")
+    render_started = time.monotonic()
+    if encoder.fallback_reason:
+        log_event(
+            30,
+            "encoder.fallback",
+            encoder=encoder.name,
+            reason=encoder.fallback_reason,
+        )
+    log_event(
+        20,
+        "render.started",
+        job_id=str(job_id),
+        profile=request.profile,
+        width=width,
+        height=height,
+        fps=fps,
+        frames=frames,
+        encoder=encoder.name,
+    )
     try:
         font_bundle = root / "fonts" / "NotoSans-ReelForge.ttf"
         background = request.manifest.composition.backgroundColor
-        source = (f"color=c=0x{background[1:]}:s={width}x{height}:r={fps}" if background else f"testsrc2=size={width}x{height}:rate={fps}")
+        source = (
+            f"color=c=0x{background[1:]}:s={width}x{height}:r={fps}"
+            if background
+            else f"testsrc2=size={width}x{height}:rate={fps}"
+        )
         input_args = ["-f", "lavfi", "-i", source]
         filters: list[str] = []
         previous = "0:v"
@@ -478,20 +521,41 @@ def render(
             if track.animation == "word-reveal":
                 units = regex.findall(r"\S+\s*", track.content)
             elif track.animation == "line-reveal":
-                units = [line + "\n" for line in _wrap_text(track.content, local_font, max(8, round(track.fontSize * height / 640)), min(round(width * track.maxWidth), width - 2 * round(width * 0.08)))]
+                units = [
+                    line + "\n"
+                    for line in _wrap_text(
+                        track.content,
+                        local_font,
+                        max(8, round(track.fontSize * height / 640)),
+                        min(round(width * track.maxWidth), width - 2 * round(width * 0.08)),
+                    )
+                ]
             else:
                 units = [track.content]
             if not units or len(units) > 24:
-                raise RenderError("TEXT_REVEAL_LIMIT", "Text reveal supports 1 to 24 words or lines")
+                raise RenderError(
+                    "TEXT_REVEAL_LIMIT", "Text reveal supports 1 to 24 words or lines"
+                )
             for unit_index in range(len(units)):
-                variant = track.model_copy(update={"content": "".join(units[: unit_index + 1]).rstrip()})
+                variant = track.model_copy(
+                    update={"content": "".join(units[: unit_index + 1]).rstrip()}
+                )
                 layer, align_factor, anchor_x, anchor_y = _make_text_layer(
                     variant, i * 24 + unit_index, local_font, width, height, fps, workdir
                 )
                 text_layer_args.extend(["-loop", "1", "-framerate", str(fps), "-i", str(layer)])
                 label = f"text{i}_{unit_index}"
-                start_frame = track.startFrame + round(unit_index * min(track.durationFrames, fps * 2) / len(units))
-                end_frame = (track.startFrame + round((unit_index + 1) * min(track.durationFrames, fps * 2) / len(units))) if unit_index < len(units) - 1 else track.startFrame + track.durationFrames
+                start_frame = track.startFrame + round(
+                    unit_index * min(track.durationFrames, fps * 2) / len(units)
+                )
+                end_frame = (
+                    (
+                        track.startFrame
+                        + round((unit_index + 1) * min(track.durationFrames, fps * 2) / len(units))
+                    )
+                    if unit_index < len(units) - 1
+                    else track.startFrame + track.durationFrames
+                )
                 start = start_frame / fps
                 end = end_frame / fps
                 filters.append(f"[{input_index}:v]format=rgba,setpts=PTS-STARTPTS[{label}]")
@@ -571,9 +635,7 @@ def render(
                         f"duck_side{index}" for index in range(len(ducked_music_labels))
                     ]
                     outputs = "".join(f"[{label}]" for label in duck_side_labels)
-                    filters.append(
-                        f"[{sidechain}]asplit={len(ducked_music_labels)}{outputs}"
-                    )
+                    filters.append(f"[{sidechain}]asplit={len(ducked_music_labels)}{outputs}")
                 for index, label in enumerate(ducked_music_labels):
                     ducked = f"ducked_music{index}"
                     filters.append(
@@ -595,12 +657,34 @@ def render(
         else:
             output_audio = ["-an"]
         filter_graph = ";".join(filters) if filters else ""
-        args = [ffmpeg, "-hide_banner", "-loglevel", "error", *input_args]
+        args = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-filter_threads",
+            "2",
+            "-filter_complex_threads",
+            "2",
+            *input_args,
+        ]
         if filter_graph:
             args.extend(["-filter_complex", filter_graph])
             args.extend(["-map", f"[{previous}]"])
         else:
             args.extend(["-map", "0:v"])
+        encoder_args = (
+            ["-preset", "ultrafast", "-crf", "24" if request.profile == "preview" else "20"]
+            if encoder.name == "libx264"
+            else [
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                "28" if request.profile == "preview" else "24",
+                "-look_ahead",
+                "0",
+            ]
+        )
         args.extend(
             [
                 *output_audio,
@@ -609,14 +693,11 @@ def render(
                 "-r",
                 str(fps),
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "24" if request.profile == "preview" else "20",
+                encoder.name,
+                *encoder_args,
                 "-pix_fmt",
                 "yuv420p",
-                "-threads",
+                "-threads:v",
                 "2",
                 "-movflags",
                 "+faststart",
@@ -654,34 +735,52 @@ def render(
         reader.start()
         err_reader.start()
         started = time.monotonic()
+        peak_working_set = 0
+        monitor_stop = threading.Event()
+        sample_memory = resource_sampler(process.pid)
+
+        def monitor_memory() -> None:
+            nonlocal peak_working_set
+            while not monitor_stop.is_set():
+                peak_working_set = max(peak_working_set, sample_memory())
+                monitor_stop.wait(0.1)
+
+        memory_thread = threading.Thread(target=monitor_memory, daemon=True)
+        memory_thread.start()
         last = 0.05
-        while process.poll() is None:
-            if cancelled.wait(0.1):
-                process.terminate()
+        try:
+            while process.poll() is None:
+                if cancelled.wait(0.1):
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    raise RenderError("CANCELLED", "Render was cancelled")
+                if time.monotonic() - started > MAX_RENDER_SECONDS:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    raise RenderError("PROCESS_TIMEOUT", "Render exceeded the 15-minute limit")
                 try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                raise RenderError("CANCELLED", "Render was cancelled")
-            if time.monotonic() - started > MAX_RENDER_SECONDS:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                raise RenderError("PROCESS_TIMEOUT", "Render exceeded the 15-minute limit")
-            try:
-                line = messages.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            if line and line.startswith("frame="):
-                try:
-                    fraction = min(0.97, 0.05 + 0.9 * int(line.partition("=")[2]) / frames)
-                    if fraction > last:
-                        last = fraction
-                        progress("RENDERING", fraction)
-                except ValueError:
-                    pass
+                    line = messages.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if line and line.startswith("frame="):
+                    try:
+                        fraction = min(0.97, 0.05 + 0.9 * int(line.partition("=")[2]) / frames)
+                        if fraction > last:
+                            last = fraction
+                            progress("RENDERING", fraction)
+                    except ValueError:
+                        pass
+        finally:
+            monitor_stop.set()
+            memory_thread.join(timeout=1)
+            peak_working_set = max(peak_working_set, sample_memory())
+            sample_memory.close()
         reader.join(timeout=1)
         err_reader.join(timeout=1)
         if process.returncode != 0:
@@ -692,9 +791,39 @@ def render(
         progress("VALIDATING", 0.97)
         metadata = validate_output(partial_output, width, height, fps, frames, bool(audio_tracks))
         os.replace(partial_output, output)
-        return {"relativePath": f"exports/{output.name}", "metadata": metadata}
+        render_seconds = round(time.monotonic() - render_started, 3)
+        output_bytes = output.stat().st_size
+        log_event(
+            20,
+            "render.completed",
+            job_id=str(job_id),
+            profile=request.profile,
+            encoder=encoder.name,
+            render_seconds=render_seconds,
+            output_bytes=output_bytes,
+            encoder_peak_working_set_bytes=peak_working_set or None,
+        )
+        return {
+            "relativePath": f"exports/{output.name}",
+            "metadata": metadata,
+            "metrics": {
+                "encoder": encoder.name,
+                "renderWallSeconds": render_seconds,
+                "outputBytes": output_bytes,
+                "encoderPeakWorkingSetBytes": peak_working_set or None,
+            },
+        }
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            log_event(40, "render.failed", job_id=str(job_id), code="DISK_SPACE_LOW")
+            raise RenderError("DISK_SPACE_LOW", "Local storage ran out of free space") from error
+        raise
     except AssetError as error:
+        log_event(40, "render.failed", job_id=str(job_id), code="ASSET_INVALID")
         raise RenderError("ASSET_INVALID", str(error)) from error
+    except RenderError as error:
+        log_event(40, "render.failed", job_id=str(job_id), code=error.code)
+        raise
     finally:
         partial_output.unlink(missing_ok=True)
         shutil.rmtree(workdir, ignore_errors=True)

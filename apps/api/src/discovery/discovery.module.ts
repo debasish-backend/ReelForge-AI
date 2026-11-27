@@ -9,5 +9,6 @@ import { DiscoveryService } from "./discovery.service";
   imports: [DatabaseModule, AssetsModule],
   controllers: [DiscoveryController],
   providers: [ContentProvidersService, DiscoveryService],
+  exports: [ContentProvidersService],
 })
 export class DiscoveryModule {}

@@ -1,0 +1,24 @@
+[
+  {
+    "reelId": "morning-focus",
+    "topic": "A calmer start to the day",
+    "language": "English",
+    "hook": "Choose one thing that matters today.",
+    "caption": "A small intention can change the shape of your morning.",
+    "hashtags": ["#morning", "#focus"],
+    "templateSlug": "ancient-wisdom",
+    "durationSeconds": 10,
+    "scenes": [
+      {
+        "durationSeconds": 5,
+        "text": "Write down one priority.",
+        "visualKeywords": ["notebook", "morning light"]
+      },
+      {
+        "durationSeconds": 5,
+        "text": "Close distractions and begin.",
+        "visualKeywords": ["desk", "sunlight"]
+      }
+    ]
+  }
+]

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from .models import RenderJobStatus, RenderRequest
 from .paths import storage_root
 from .renderer import RenderError, render
+from .reliability import cleanup_stale_worker_files, log_event
 
 
 class JobConflict(RuntimeError):
@@ -54,6 +55,9 @@ class JobManager:
                     )
                     self._write(status)
                 self._statuses[status.jobId] = status
+        removed = cleanup_stale_worker_files(directory.parent)
+        if removed:
+            log_event(20, "storage.cleanup", removed_entries=removed)
 
     def _write(self, status: RenderJobStatus) -> None:
         directory = storage_root() / "jobs"
@@ -138,6 +142,7 @@ class JobManager:
                 )
                 self._statuses[job_id] = completed
                 self._write(completed)
+            log_event(20, "job.completed", job_id=str(job_id))
         except RenderError as error:
             with self._lock:
                 current = self._statuses[job_id]
@@ -151,6 +156,7 @@ class JobManager:
                 )
                 self._statuses[job_id] = failed
                 self._write(failed)
+            log_event(40, "job.failed", job_id=str(job_id), code=error.code)
         except Exception:
             with self._lock:
                 current = self._statuses[job_id]
@@ -166,6 +172,7 @@ class JobManager:
                 )
                 self._statuses[job_id] = failed
                 self._write(failed)
+            log_event(40, "job.failed", job_id=str(job_id), code="RENDER_FAILED")
         finally:
             with self._lock:
                 if self._active == job_id:
@@ -195,7 +202,12 @@ class JobManager:
             if event is None:
                 raise JobNotFound("Render job is not owned by this worker process")
             event.set()
+            log_event(20, "job.cancel_requested", job_id=str(job_id))
             return status
+
+    def active_job(self) -> UUID | None:
+        with self._lock:
+            return self._active
 
 
 manager = JobManager()

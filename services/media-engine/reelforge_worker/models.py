@@ -109,7 +109,10 @@ class RenderManifest(StrictModel):
                     effect.type in ("vignette", "pan-zoom", "fade") for effect in track.effects
                 ):
                     raise ValueError("Cinematic effects require manifest schema version 2")
-                if isinstance(track, TextTrack) and track.animation in ("word-reveal", "line-reveal"):
+                if isinstance(track, TextTrack) and track.animation in (
+                    "word-reveal",
+                    "line-reveal",
+                ):
                     raise ValueError("Text reveal requires manifest schema version 2")
                 if isinstance(track, TextTrack) and track.caption:
                     raise ValueError("Caption tracks require manifest schema version 2")

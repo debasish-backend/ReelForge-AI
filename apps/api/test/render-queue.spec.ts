@@ -182,6 +182,68 @@ async function createJob(
   return result.json;
 }
 
+async function importFixtureFont(): Promise<string> {
+  const fontRoot = resolve(tempRoot, "font-fixture");
+  await mkdir(fontRoot, { recursive: true });
+  const python = resolve(workerRoot, ".venv/Scripts/python.exe");
+  const buildScript =
+    "import sys; from pathlib import Path; from reelforge_worker.font_setup import build_font_bundle; build_font_bundle(Path(sys.argv[1]) / 'storage')";
+  await execFileAsync(python, ["-c", buildScript, fontRoot], {
+    cwd: workerRoot,
+    env: process.env,
+    windowsHide: true,
+    timeout: 60_000,
+  });
+  const fontPath = resolve(fontRoot, "storage/fonts/NotoSans-ReelForge.ttf");
+  const query = new URLSearchParams({
+    kind: "font",
+    name: "NotoSans-ReelForge.ttf",
+    license: "SIL Open Font License 1.1",
+    source: "ReelForge pinned Fontsource Noto Sans OFL fixture",
+  });
+  const response = await fetch(`${baseUrl}/assets/import?${query}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: new Uint8Array(await readFile(fontPath)),
+  });
+  const result = (await response.json()) as {
+    asset?: { id: string };
+    code?: string;
+  };
+  expect(response.status).toBe(201);
+  expect(result.asset?.id).toBeTruthy();
+  return result.asset!.id;
+}
+
+async function importFixtureCover(): Promise<string> {
+  const python = resolve(workerRoot, ".venv/Scripts/python.exe");
+  const coverPath = resolve(tempRoot, "planner-cover.png");
+  await execFileAsync(
+    python,
+    [
+      "-c",
+      "import sys; from PIL import Image; Image.new('RGB', (96, 160), (32, 72, 96)).save(sys.argv[1])",
+      coverPath,
+    ],
+    { cwd: workerRoot, env: process.env, windowsHide: true, timeout: 30_000 },
+  );
+  const query = new URLSearchParams({
+    kind: "image",
+    name: "planner-cover.png",
+    license: "CC0 synthetic test fixture",
+    source: "Generated integration-test cover image",
+  });
+  const response = await fetch(`${baseUrl}/assets/import?${query}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: new Uint8Array(await readFile(coverPath)),
+  });
+  const result = (await response.json()) as { asset?: { id: string } };
+  expect(response.status).toBe(201);
+  expect(result.asset?.id).toBeTruthy();
+  return result.asset!.id;
+}
+
 beforeAll(async () => {
   const workerPort = await availablePort();
   token = randomUUID() + randomUUID();
@@ -236,6 +298,445 @@ afterAll(async () => {
 });
 
 describe("durable render queue", () => {
+  it("accepts the checked-in starter sample as an offline batch import", async () => {
+    const content = await readFile(
+      resolve(repositoryRoot, "samples/morning-focus.json"),
+      "utf8",
+    );
+    const preview = await api("/batches/preview", "POST", {
+      name: "Morning focus sample",
+      format: "json",
+      profile: "preview",
+      content,
+    });
+
+    expect(preview.response.status).toBe(201);
+    expect(preview.json).toMatchObject({ validCount: 1, invalidCount: 0 });
+    expect(preview.json.rows[0].input).toMatchObject({
+      reelId: "morning-focus",
+      templateSlug: "ancient-wisdom",
+    });
+  });
+
+  it("previews mixed CSV, queues reviewed reels sequentially, and exports SRT files under each reel ID", async () => {
+    const fontAssetId = await importFixtureFont();
+    const csv = [
+      "reel_id,topic,language,hook,caption,hashtags,duration_seconds,font_asset_id,scene_1_text,scene_1_visual_keywords",
+      'reel-night-rain,"night rain in Delhi",English,"Rain changes the city.",A small night story,"#rain #city",5,' +
+        fontAssetId +
+        ',"Listen between the drops.",rain|streetlights',
+      "reel-invalid,wisdom,English,,This row needs a hook,#wisdom,5," +
+        fontAssetId +
+        ',"One quiet thought",reflection',
+      'reel-memories,old memories,Odia,"The old song returns.",A memory held gently,#memories,5,' +
+        fontAssetId +
+        ',"ସେହି ଗୀତ ଫେରି ଆସେ",old song|memories',
+    ].join("\r\n");
+    const imported = {
+      format: "csv",
+      content: csv,
+      name: "reviewed reel set",
+      profile: "preview",
+    };
+    const preview = await api("/batches/preview", "POST", imported);
+    expect(preview.response.status).toBe(201);
+    expect(preview.json).toMatchObject({ validCount: 2, invalidCount: 1 });
+    expect(preview.json.rows[0].plan).toMatchObject({
+      templateSlug: "midnight-rain",
+      totalFrames: 150,
+    });
+    expect(preview.json.rows[1].errors).toEqual(
+      expect.arrayContaining([expect.objectContaining({ field: "hook" })]),
+    );
+    const beforeJobs = await api("/render-jobs?page=1&pageSize=100");
+    const saved = await api("/batches", "POST", imported);
+    expect(saved.response.status).toBe(201);
+    expect(saved.json.status).toBe("DRAFT");
+    expect(saved.json.items.map((item: any) => item.status)).toEqual([
+      "READY",
+      "INVALID",
+      "READY",
+    ]);
+    const ready = saved.json.items.filter(
+      (item: any) => item.status === "READY",
+    );
+    expect(ready[0].renderJobId).toBeNull();
+    const queued = await api(`/batches/${saved.json.id}/enqueue`, "POST", {
+      reelIds: ready.map((item: any) => item.reelId),
+    });
+    expect(queued.response.status).toBe(201);
+    expect(queued.json.outcomes.every((item: any) => item.queued)).toBe(true);
+    expect(
+      queued.json.batch.items.find((item: any) => item.status === "INVALID")
+        .errors[0].field,
+    ).toBe("hook");
+    const afterJobs = await api("/render-jobs?page=1&pageSize=100");
+    expect(afterJobs.json.total).toBe((beforeJobs.json.total as number) + 2);
+
+    const completed = await Promise.all(
+      ready.map((item: any) =>
+        waitForJob(
+          queued.json.batch.items.find(
+            (batchItem: any) => batchItem.reelId === item.reelId,
+          ).renderJobId,
+          (job) => job.status === "COMPLETED",
+        ),
+      ),
+    );
+    expect(
+      new Date(completed[0].attempts[0].startedAt).getTime(),
+    ).toBeLessThanOrEqual(
+      new Date(completed[1].attempts[0].startedAt).getTime(),
+    );
+    const finished = await api(`/batches/${saved.json.id}`);
+    expect(finished.json.status).toBe("COMPLETED");
+    for (const item of finished.json.items.filter(
+      (entry: any) => entry.renderJobId,
+    )) {
+      expect(item.export).toMatchObject({
+        reelId: item.reelId,
+        captionFileName: `reel-${item.reelId}-captions.srt`,
+      });
+      const captions = await fetch(
+        `http://127.0.0.1:${(application!.getHttpServer().address() as { port: number }).port}${item.export.captionsDownloadUrl}`,
+      );
+      expect(captions.status).toBe(200);
+      expect(captions.headers.get("content-disposition")).toContain(
+        `reel-${item.reelId}-captions.srt`,
+      );
+      const srt = await captions.text();
+      expect(srt).toContain("00:00:00,000 --> 00:00:05,000");
+      expect(srt).toContain(
+        item.reelId === ready[0].reelId
+          ? "Listen between the drops."
+          : "ସେହି ଗୀତ ଫେରି ଆସେ",
+      );
+    }
+
+    const duplicate = await api("/batches/preview", "POST", {
+      format: "json",
+      content: JSON.stringify([{ ...ready[0].input, reelId: undefined }]),
+    });
+    expect(duplicate.json.invalidCount).toBe(1);
+    expect(duplicate.json.rows[0].errors[0].message).toContain(
+      "already queued",
+    );
+  });
+
+  it("plans a week, bundles a real reel with its cover and caption, and aggregates only reported analytics", async () => {
+    const fontAssetId = await importFixtureFont();
+    const coverAssetId = await importFixtureCover();
+    const draftBatch = await api("/batches", "POST", {
+      format: "json",
+      content: JSON.stringify([
+        {
+          reelId: "reel-planner-week-one",
+          topic: "a quiet plan",
+          language: "English",
+          hook: "Make room for a better day",
+          fontAssetId,
+          durationSeconds: 5,
+          scenes: [{ text: "Choose one small step", durationSeconds: 5 }],
+        },
+      ]),
+    });
+    const batchItem = draftBatch.json.items[0];
+    const queued = await api(`/batches/${draftBatch.json.id}/enqueue`, "POST", {
+      reelIds: [batchItem.reelId],
+    });
+    const renderJobId = queued.json.batch.items[0].renderJobId as string;
+    const rendered = await waitForJob(
+      renderJobId,
+      (job) => job.status === "COMPLETED",
+    );
+    expect(rendered.export).toBeTruthy();
+
+    const firstCreated = await api("/planner/calendar", "POST", {
+      title: "Monday inspiration",
+      platform: "instagram",
+      scheduledAt: "2026-11-23T12:00:00.000Z",
+      caption: "A small step still counts.",
+      hashtags: ["#focus", "#reels"],
+      renderJobId,
+    });
+    expect(firstCreated.response.status).toBe(201);
+    expect(firstCreated.json.status).toBe("DRAFT");
+    expect(firstCreated.json.render.export.checksum).toBe(
+      rendered.export.checksum,
+    );
+
+    const missingCover = await api(
+      `/planner/calendar/${firstCreated.json.id}`,
+      "PATCH",
+      { status: "READY" },
+    );
+    expect(missingCover.response.status).toBe(400);
+    const ready = await api(
+      `/planner/calendar/${firstCreated.json.id}`,
+      "PATCH",
+      { status: "READY", coverAssetId },
+    );
+    expect(ready.response.status).toBe(200);
+    expect(ready.json.status).toBe("READY");
+
+    const bundleResponse = await fetch(
+      `${baseUrl}/planner/calendar/${firstCreated.json.id}/bundle`,
+    );
+    expect(bundleResponse.status).toBe(200);
+    expect(bundleResponse.headers.get("content-type")).toContain(
+      "application/zip",
+    );
+    expect(bundleResponse.headers.get("content-disposition")).toContain(
+      `reelforge-post-${firstCreated.json.id}.zip`,
+    );
+    const bundlePath = resolve(tempRoot, "planner-publishing-bundle.zip");
+    await writeFile(
+      bundlePath,
+      new Uint8Array(await bundleResponse.arrayBuffer()),
+    );
+    const inspectZip = [
+      "import json, sys; from zipfile import ZipFile",
+      "z=ZipFile(sys.argv[1]); names=sorted(z.namelist())",
+      "video=z.read('reel.mp4'); cover=z.read('cover.png')",
+      "post=json.loads(z.read('post.json'))",
+      "print(json.dumps({'names':names,'videoHasMp4Header':video[4:8] == b'ftyp','coverIsPng':cover.startswith(bytes.fromhex('89504e470d0a1a0a')),'caption':z.read('caption.txt').decode(),'post':post}))",
+    ].join("; ");
+    const inspected = await execFileAsync(
+      resolve(workerRoot, ".venv/Scripts/python.exe"),
+      ["-c", inspectZip, bundlePath],
+      { cwd: workerRoot, env: process.env, windowsHide: true, timeout: 30_000 },
+    );
+    const bundle = JSON.parse(inspected.stdout) as {
+      names: string[];
+      videoHasMp4Header: boolean;
+      coverIsPng: boolean;
+      caption: string;
+      post: { platform: string; renderJobId: string };
+    };
+    expect(bundle.names).toEqual([
+      "caption.txt",
+      "cover.png",
+      "post.json",
+      "reel.mp4",
+    ]);
+    expect(bundle.videoHasMp4Header).toBe(true);
+    expect(bundle.coverIsPng).toBe(true);
+    expect(bundle.caption).toBe(
+      "A small step still counts.\n\n#focus #reels\n",
+    );
+    expect(bundle.post).toMatchObject({
+      platform: "instagram",
+      renderJobId,
+      exportChecksum: rendered.export.checksum,
+    });
+
+    const firstPublished = await api(
+      `/planner/calendar/${firstCreated.json.id}`,
+      "PATCH",
+      {
+        status: "PUBLISHED",
+        publishedUrl: "https://social.example/posts/monday-focus",
+        publishedAt: "2026-11-24T10:00:00.000Z",
+      },
+    );
+    expect(firstPublished.response.status).toBe(200);
+    const firstMetrics = await api(
+      `/planner/calendar/${firstCreated.json.id}/analytics`,
+      "POST",
+      {
+        reach: 100,
+        watchTimeSeconds: 600,
+        saves: 4,
+        shares: 5,
+        followersGained: 10,
+      },
+    );
+    expect(firstMetrics.json.reach).toBe(100);
+
+    const secondCreated = await api("/planner/calendar", "POST", {
+      title: "Wednesday short version",
+      platform: "tiktok",
+      scheduledAt: "2026-11-25T12:00:00.000Z",
+      caption: "One small step changes the pace.",
+      hashtags: ["#tiktok", "#habits"],
+      renderJobId,
+      coverAssetId,
+    });
+    const secondReady = await api(
+      `/planner/calendar/${secondCreated.json.id}`,
+      "PATCH",
+      { status: "READY" },
+    );
+    expect(secondReady.json.status).toBe("READY");
+    const secondPublished = await api(
+      `/planner/calendar/${secondCreated.json.id}`,
+      "PATCH",
+      {
+        status: "PUBLISHED",
+        publishedUrl: "https://social.example/posts/wednesday-step",
+        publishedAt: "2026-11-26T10:00:00.000Z",
+      },
+    );
+    expect(secondPublished.json.caption).toBe(
+      "One small step changes the pace.",
+    );
+    await api(`/planner/calendar/${secondCreated.json.id}/analytics`, "POST", {
+      reach: null,
+      saves: 2,
+    });
+
+    const range = "from=2026-11-23&to=2026-11-29";
+    const calendar = await api(`/planner/calendar?${range}`);
+    expect(calendar.json.items).toHaveLength(2);
+    expect(calendar.json.items.map((item: any) => item.platform)).toEqual([
+      "instagram",
+      "tiktok",
+    ]);
+    const dashboard = await api(`/planner/analytics?${range}`);
+    expect(dashboard.json).toMatchObject({
+      publishedEntries: 2,
+      metrics: {
+        reach: {
+          value: 100,
+          knownEntries: 1,
+          totalEntries: 2,
+          complete: false,
+        },
+        saves: {
+          value: 6,
+          knownEntries: 2,
+          totalEntries: 2,
+          complete: true,
+        },
+      },
+      followerConversionRatePercent: {
+        value: 10,
+        eligibleEntries: 1,
+        totalEntries: 2,
+      },
+    });
+    expect(dashboard.json.metrics.reach.value).not.toBe(0);
+    const csv = await fetch(`${baseUrl}/planner/exports.csv?${range}`);
+    expect(csv.status).toBe(200);
+    expect(csv.headers.get("content-disposition")).toContain(".csv");
+    const csvText = await csv.text();
+    expect(csvText).toContain("instagram");
+    expect(csvText).toContain("tiktok");
+    expect(csvText).toContain("A small step still counts.");
+    expect(csvText).toContain('"100","600","4","5","10"');
+    const tiktokRow = csvText
+      .split("\r\n")
+      .find((line) => line.includes("Wednesday short version"));
+    expect(tiktokRow).toContain(',,"2",,');
+
+    const localMidnightDraft = await api("/planner/calendar", "POST", {
+      title: "Local midnight post",
+      platform: "youtube-shorts",
+      scheduledAt: "2026-11-22T20:00:00.000Z",
+      caption: "A post just after midnight in India.",
+      hashtags: [],
+    });
+    const localDay = await api(
+      "/planner/calendar?from=2026-11-23&to=2026-11-23&timezoneOffsetMinutes=-330",
+    );
+    expect(
+      localDay.json.items.some(
+        (item: any) => item.id === localMidnightDraft.json.id,
+      ),
+    ).toBe(true);
+    const utcDay = await api("/planner/calendar?from=2026-11-23&to=2026-11-23");
+    expect(
+      utcDay.json.items.some(
+        (item: any) => item.id === localMidnightDraft.json.id,
+      ),
+    ).toBe(false);
+
+    const deleteCover = await api(`/assets/${coverAssetId}`, "DELETE");
+    expect(deleteCover.response.status).toBe(409);
+    expect(deleteCover.json.code).toBe("ASSET_IN_USE");
+  });
+
+  it("cancels a batch render and retries failed batch rows with a new render attempt", async () => {
+    const fontAssetId = await importFixtureFont();
+    const queue = application!.get(RenderQueueService);
+    await queue.onModuleDestroy();
+    const cancelBatch = await api("/batches", "POST", {
+      format: "json",
+      content: JSON.stringify([
+        {
+          reelId: "reel-cancel-active",
+          topic: "quiet scene",
+          language: "English",
+          hook: "A long preview that will be cancelled",
+          fontAssetId,
+          durationSeconds: 10,
+          scenes: [{ text: "Keep going slowly" }],
+        },
+      ]),
+    });
+    const cancelItem = cancelBatch.json.items[0];
+    const enqueued = await api(
+      `/batches/${cancelBatch.json.id}/enqueue`,
+      "POST",
+      { reelIds: [cancelItem.reelId] },
+    );
+    const cancelJobId = enqueued.json.batch.items[0].renderJobId;
+    const cancelled = await api(
+      `/batches/${cancelBatch.json.id}/cancel`,
+      "POST",
+    );
+    expect(cancelled.response.status).toBe(201);
+    const cancelledJob = await waitForJob(
+      cancelJobId,
+      (job) => job.status === "CANCELLED",
+    );
+    expect(cancelledJob.export).toBeNull();
+    expect(cancelled.json.status).toBe("CANCELLED");
+    queue.start();
+
+    const failedBatch = await api("/batches", "POST", {
+      format: "json",
+      content: JSON.stringify([
+        {
+          reelId: "reel-retry-font",
+          topic: "font failure",
+          language: "English",
+          hook: "\uE000",
+          fontAssetId,
+          durationSeconds: 5,
+          scenes: [
+            {
+              text: "This fixture uses a glyph missing from the licensed font",
+            },
+          ],
+        },
+      ]),
+    });
+    const failedItem = failedBatch.json.items[0];
+    const failedEnqueue = await api(
+      `/batches/${failedBatch.json.id}/enqueue`,
+      "POST",
+      { reelIds: [failedItem.reelId] },
+    );
+    const failedJobId = failedEnqueue.json.batch.items[0].renderJobId;
+    const failed = await waitForJob(
+      failedJobId,
+      (job) => job.status === "FAILED",
+    );
+    expect(failed.error.code).toMatch(/GLYPH|FONT/);
+    const retry = await api(`/batches/${failedBatch.json.id}/retry`, "POST");
+    expect(retry.response.status).toBe(201);
+    expect(retry.json.outcomes).toEqual([
+      { reelId: failedItem.reelId, retried: true },
+    ]);
+    const retried = await waitForJob(
+      failedJobId,
+      (job) => job.status === "FAILED" && job.attemptCount === 2,
+    );
+    expect(retried.attempts).toHaveLength(2);
+    expect(retried.attempts[0].id).not.toBe(retried.attempts[1].id);
+  });
+
   it("runs attempts sequentially, persists progress through API reconnect, and exposes verified exports", async () => {
     const created = await api("/projects", "POST", {
       name: "Queue acceptance",

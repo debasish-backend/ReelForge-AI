@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,6 +19,13 @@ from .audio_studio import SpeechRequest, VoiceError, discover_voices, synthesize
 from .models import RenderJobStatus, RenderManifest, RenderRequest, validate_manifest
 from .paths import resolve_storage_path
 from .renderer import RenderError, text_shaping_ready
+from .reliability import (
+    cleanup_stale_worker_files,
+    ffmpeg_diagnostics,
+    storage_diagnostics,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 
 @asynccontextmanager
@@ -131,6 +139,29 @@ def cancel_render(
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
+@app.get("/internal/diagnostics")
+def diagnostics(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    require_internal_token(authorization)
+    root = Path(os.getenv("STORAGE_ROOT", ""))
+    return {
+        "ffmpeg": ffmpeg_diagnostics(),
+        "textShapingReady": text_shaping_ready(),
+        "renderConcurrency": 1,
+        "encoderThreads": 2,
+        "filterThreads": 2,
+        "storage": storage_diagnostics(root),
+        "activeRender": manager.active_job() is not None,
+    }
+
+
+@app.post("/internal/maintenance/cleanup")
+def cleanup(authorization: str | None = Header(default=None)) -> dict[str, int]:
+    require_internal_token(authorization)
+    root = Path(os.getenv("STORAGE_ROOT", ""))
+    removed = cleanup_stale_worker_files(root, active_job=manager.active_job())
+    return {"removedEntries": removed}
+
+
 @app.get("/internal/audio/voices")
 def audio_voices(
     language: str | None = None,
@@ -146,9 +177,10 @@ async def audio_speech(
     authorization: str | None = Header(default=None),
 ) -> Response:
     require_internal_token(authorization)
-    if request.headers.get("content-length", "0").isdigit() and int(
-        request.headers["content-length"]
-    ) > 8_192:
+    if (
+        request.headers.get("content-length", "0").isdigit()
+        and int(request.headers["content-length"]) > 8_192
+    ):
         raise HTTPException(
             status_code=413,
             detail={

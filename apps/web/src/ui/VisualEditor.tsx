@@ -14,13 +14,13 @@ import {
   undoEditor,
 } from "./editor-model";
 import "./editor.css";
-
-const API_ORIGIN = "http://127.0.0.1:3000";
+import { API_ORIGIN } from "../api-origin";
 type Asset = {
   id: string;
   displayName: string;
   kind: "video" | "image" | "audio" | "font";
   contentUrl: string;
+  proxyUrl?: string | null;
   thumbnailUrl: string | null;
   metadata: { durationSeconds?: number | null };
 };
@@ -1030,7 +1030,7 @@ export function VisualEditor({
               {activeVisuals.map((track) => {
                 const asset = assets.find((item) => item.id === track.assetId);
                 const src = asset
-                  ? `${API_ORIGIN}${asset.contentUrl}`
+                  ? `${API_ORIGIN}${asset.proxyUrl ?? asset.contentUrl}`
                   : undefined;
                 const transform = track.transform;
                 const selectedFont = assets.find(

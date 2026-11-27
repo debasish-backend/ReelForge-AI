@@ -8,6 +8,9 @@ import { RenderQueueModule } from "./render-queue/render-queue.module";
 import { TemplatesModule } from "./templates/templates.module";
 import { AudioStudioModule } from "./audio-studio/audio-studio.module";
 import { DiscoveryModule } from "./discovery/discovery.module";
+import { BatchDirectorModule } from "./batches/batch-director.module";
+import { PlannerModule } from "./planner/planner.module";
+import { MaintenanceModule } from "./maintenance/maintenance.module";
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
@@ -18,6 +21,9 @@ import { DiscoveryModule } from "./discovery/discovery.module";
     TemplatesModule,
     AudioStudioModule,
     DiscoveryModule,
+    BatchDirectorModule,
+    PlannerModule,
+    MaintenanceModule,
   ],
   controllers: [HealthController],
 })

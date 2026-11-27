@@ -70,6 +70,16 @@ export class AssetsController {
     await this.streamFile(path, response, undefined, "image/jpeg", "inline");
   }
 
+  @Get(":assetId/proxy")
+  async proxy(
+    @Param("assetId") assetId: string,
+    @Headers("range") range: string | undefined,
+    @Res() response: Response,
+  ): Promise<void> {
+    const { path } = await this.assets.resolveProxy(assetId);
+    await this.streamFile(path, response, range, "video/mp4", "inline");
+  }
+
   @Get(":assetId/content")
   async content(
     @Param("assetId") assetId: string,

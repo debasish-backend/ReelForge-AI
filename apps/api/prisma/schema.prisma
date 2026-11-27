@@ -45,6 +45,7 @@ model Asset {
   createdAt       DateTime         @default(now())
   usages          AssetUsage[]
   renderJobUsages RenderJobAsset[]
+  calendarCovers  CalendarEntry[]  @relation("CalendarCover")
 
   @@index([kind, createdAt])
   @@index([createdAt])
@@ -74,6 +75,8 @@ model RenderJob {
   attempts               RenderAttempt[]
   export                 Export?
   assetUsages            RenderJobAsset[]
+  batchItem              BatchItem?
+  calendarEntries        CalendarEntry[]
 
   @@index([status, createdAt])
 }
@@ -156,16 +159,89 @@ model BrandProfile {
 }
 
 model ContentIdea {
-  id          String   @id @default(uuid())
-  provider    String
-  topic       String
-  language    String
-  hook        String
-  scenes      String
-  caption     String
-  hashtags    String
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id        String   @id @default(uuid())
+  provider  String
+  topic     String
+  language  String
+  hook      String
+  scenes    String
+  caption   String
+  hashtags  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([updatedAt])
+}
+
+model ReelBatch {
+  id        String      @id @default(uuid())
+  name      String
+  profile   String      @default("preview")
+  status    String      @default("DRAFT")
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  items     BatchItem[]
+
+  @@index([updatedAt])
+}
+
+model BatchItem {
+  id                String     @id @default(uuid())
+  batchId           String
+  rowNumber         Int
+  reelId            String     @unique
+  fingerprint       String
+  queuedFingerprint String?    @unique
+  inputData         String
+  planData          String?
+  errors            String
+  status            String     @default("READY")
+  projectId         String?
+  projectVersionId  String?
+  renderJobId       String?    @unique
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+  batch             ReelBatch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  renderJob         RenderJob? @relation(fields: [renderJobId], references: [id], onDelete: SetNull)
+
+  @@unique([batchId, rowNumber])
+  @@index([batchId, status, rowNumber])
+  @@index([fingerprint])
+}
+
+model CalendarEntry {
+  id           String           @id @default(uuid())
+  title        String
+  platform     String
+  status       String           @default("DRAFT")
+  scheduledAt  DateTime
+  caption      String
+  hashtags     String           @default("[]")
+  renderJobId  String?
+  coverAssetId String?
+  publishedUrl String?
+  publishedAt  DateTime?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  renderJob    RenderJob?       @relation(fields: [renderJobId], references: [id], onDelete: Restrict)
+  coverAsset   Asset?           @relation("CalendarCover", fields: [coverAssetId], references: [id], onDelete: Restrict)
+  analytics    AnalyticsRecord?
+
+  @@index([scheduledAt, status])
+  @@index([platform, status])
+  @@index([renderJobId])
+}
+
+model AnalyticsRecord {
+  id               String        @id @default(uuid())
+  calendarEntryId  String        @unique
+  reach            Int?
+  watchTimeSeconds Float?
+  saves            Int?
+  shares           Int?
+  followersGained  Int?
+  recordedAt       DateTime      @default(now())
+  calendarEntry    CalendarEntry @relation(fields: [calendarEntryId], references: [id], onDelete: Cascade)
+
+  @@index([recordedAt])
 }

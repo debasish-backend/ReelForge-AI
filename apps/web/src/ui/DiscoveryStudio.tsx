@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-
-const API = "http://127.0.0.1:3000/api/v1";
+import { API_BASE } from "../api-origin";
+const API = API_BASE;
 type Scene = {
   durationSeconds: number;
   text: string;

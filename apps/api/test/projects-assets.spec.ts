@@ -13,6 +13,7 @@ import { DatabaseService } from "../src/database.service";
 const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(__dirname, "../../..");
 const apiRoot = resolve(repositoryRoot, "apps/api");
+const workerRoot = resolve(repositoryRoot, "services/media-engine");
 const tempRoot = resolve(
   repositoryRoot,
   "storage/temp",
@@ -221,10 +222,53 @@ describe("projects and local media library integration", () => {
     expect(saved.value).toEqual([
       expect.objectContaining({ id, provider: "manual" }),
     ]);
+    const backup = await fetch(`${baseUrl}/diagnostics/backup`);
+    expect(backup.status).toBe(200);
+    expect(backup.headers.get("content-type")).toContain("application/gzip");
+    const archive = new Uint8Array(await backup.arrayBuffer());
+    expect(archive.length).toBeGreaterThan(100);
+    const archivePath = resolve(tempRoot, "verified-backup.tar.gz");
+    await writeFile(archivePath, archive);
+    const snapshotCheck = await execFileAsync(
+      resolve(workerRoot, ".venv/Scripts/python.exe"),
+      [
+        "-c",
+        "import sqlite3,sys,tarfile,tempfile,pathlib; t=tarfile.open(sys.argv[1]); d=tempfile.TemporaryDirectory(); f=pathlib.Path(d.name)/'snapshot.db'; f.write_bytes(t.extractfile('database/reelforge.db').read()); c=sqlite3.connect(f); print(c.execute('select count(*) from ContentIdea where id=?',(sys.argv[2],)).fetchone()[0]); c.close(); d.cleanup()",
+        archivePath,
+        id,
+      ],
+      { cwd: repositoryRoot, windowsHide: true, timeout: 30_000 },
+    );
+    expect(snapshotCheck.stdout.trim()).toBe("1");
     const removed = await jsonRequest(`/content/ideas/${id}`, "DELETE");
     expect(removed.value.deleted).toBe(true);
-    const missing = await jsonRequest(`/content/ideas/${id}`);
-    expect(missing.response.status).toBe(404);
+    const restored = await fetch(`${baseUrl}/diagnostics/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/gzip" },
+      body: archive,
+    });
+    expect(restored.status).toBe(200);
+    expect(await restored.json()).toMatchObject({ restored: true });
+    const restoredDbCheck = await execFileAsync(
+      resolve(workerRoot, ".venv/Scripts/python.exe"),
+      [
+        "-c",
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('select count(*) from ContentIdea where id=?',(sys.argv[2],)).fetchone()[0]); c.close()",
+        resolve(tempRoot, "database", "reelforge.db"),
+        id,
+      ],
+      { cwd: repositoryRoot, windowsHide: true, timeout: 30_000 },
+    );
+    expect(restoredDbCheck.stdout.trim()).toBe("1");
+    expect(await application.get(DatabaseService).contentIdea.count()).toBe(1);
+    const restoredIdeas = await jsonRequest("/content/ideas");
+    expect(restoredIdeas.value).toEqual([
+      expect.objectContaining({ id, hook: "Keep one minute for yourself" }),
+    ]);
+    const removedAgain = await jsonRequest(`/content/ideas/${id}`, "DELETE");
+    expect(removedAgain.value.deleted).toBe(true);
+    const emptyAgain = await jsonRequest("/content/ideas");
+    expect(emptyAgain.value).toEqual([]);
   });
 
   it("imports probed media, serves ranges, snapshots project assets and reopens SQLite state", async () => {
@@ -338,6 +382,7 @@ describe("projects and local media library integration", () => {
     );
     const video = videoUpload.value.asset as Record<string, unknown>;
     const videoId = String(video.id);
+    expect(video.proxyUrl).toBe(`/api/v1/assets/${videoId}/proxy`);
     expect(
       (video.metadata as Record<string, unknown>).durationSeconds,
     ).toBeCloseTo(2, 1);
@@ -349,6 +394,14 @@ describe("projects and local media library integration", () => {
     expect(updatedAsset.value.displayName).toBe("Kitchen video");
     expect(updatedAsset.value.license).toBe("CC0");
     expect(video.thumbnailUrl).toBe(`/api/v1/assets/${videoId}/thumbnail`);
+    const proxyResponse = await fetch(`${baseUrl}/assets/${videoId}/proxy`, {
+      headers: { Range: "bytes=0-127" },
+    });
+    expect(proxyResponse.status).toBe(206);
+    expect(proxyResponse.headers.get("content-range")).toMatch(
+      /^bytes 0-127\//,
+    );
+    expect((await proxyResponse.arrayBuffer()).byteLength).toBe(128);
 
     const duplicate = await upload("video", "duplicate.mp4", videoBytes);
     expect(duplicate.response.status).toBe(201);

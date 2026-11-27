@@ -7,10 +7,11 @@ import type { EditorManifest } from "./editor-model";
 import { VisualEditor } from "./VisualEditor";
 import { TemplateGallery } from "./TemplateGallery";
 import { DiscoveryStudio } from "./DiscoveryStudio";
+import { BatchDirector } from "./BatchDirector";
+import { PlannerStudio } from "./PlannerStudio";
+import { DiagnosticsStudio } from "./DiagnosticsStudio";
 import "./discovery.css";
-
-const API_ORIGIN = "http://127.0.0.1:3000";
-const API_BASE = `${API_ORIGIN}/api/v1`;
+import { API_ORIGIN, API_BASE } from "../api-origin";
 
 type Page<T> = { items: T[]; total: number; page: number; pageSize: number };
 type Manifest = EditorManifest;
@@ -44,6 +45,8 @@ type Asset = {
   source: string | null;
   thumbnailUrl: string | null;
   contentUrl: string;
+  proxyUrl?: string | null;
+  proxyStatus?: "ready" | "unavailable" | "not-applicable";
   createdAt: string;
 };
 type ApiFailure = Error & { code?: string; status?: number };
@@ -149,13 +152,24 @@ function useRoute() {
     projectId: readProjectId(pathname),
     isRenderQueue: pathname === "/renders",
     isDiscovery: pathname === "/discover",
+    isBatch: pathname === "/batch",
+    isPlanner: pathname === "/planner",
+    isDiagnostics: pathname === "/diagnostics",
     navigate,
   };
 }
 
 export function App() {
   const queryClient = useQueryClient();
-  const { projectId, isRenderQueue, isDiscovery, navigate } = useRoute();
+  const {
+    projectId,
+    isRenderQueue,
+    isDiscovery,
+    isBatch,
+    isPlanner,
+    isDiagnostics,
+    navigate,
+  } = useRoute();
   const health = useQuery({
     queryKey: ["health"],
     queryFn: () => api<HealthResponse>("/health"),
@@ -181,7 +195,12 @@ export function App() {
           <i /> LOCAL STUDIO
         </span>
         <span className="topbar-spacer" />
-        {(projectId || isRenderQueue || isDiscovery) && (
+        {(projectId ||
+          isRenderQueue ||
+          isDiscovery ||
+          isBatch ||
+          isPlanner ||
+          isDiagnostics) && (
           <button className="quiet-button" onClick={() => navigate("/")}>
             Library
           </button>
@@ -200,12 +219,39 @@ export function App() {
         >
           Ideas & stock
         </button>
+        <button
+          className="quiet-button queue-nav"
+          onClick={() => navigate("/batch")}
+          aria-current={isBatch ? "page" : undefined}
+        >
+          Batch studio
+        </button>
+        <button
+          className="quiet-button queue-nav"
+          onClick={() => navigate("/planner")}
+          aria-current={isPlanner ? "page" : undefined}
+        >
+          Content planner
+        </button>
+        <button
+          className="quiet-button"
+          onClick={() => navigate("/diagnostics")}
+          aria-current={isDiagnostics ? "page" : undefined}
+        >
+          Diagnostics
+        </button>
         <span className="avatar" aria-hidden="true">
           S
         </span>
       </header>
 
-      {isDiscovery ? (
+      {isDiagnostics ? (
+        <DiagnosticsStudio onBack={() => navigate("/")} />
+      ) : isPlanner ? (
+        <PlannerStudio onBack={() => navigate("/")} />
+      ) : isBatch ? (
+        <BatchDirector onBack={() => navigate("/")} />
+      ) : isDiscovery ? (
         <DiscoveryStudio onBack={() => navigate("/")} />
       ) : isRenderQueue ? (
         <RenderQueueScreen />
@@ -616,7 +662,7 @@ function AssetCard({
             controls
             preload="none"
             poster={thumbnailUrl ?? undefined}
-            src={contentUrl}
+            src={asset.proxyUrl ? `${API_ORIGIN}${asset.proxyUrl}` : contentUrl}
             aria-label={`Preview ${asset.displayName}`}
           />
         ) : asset.kind === "audio" ? (
@@ -646,6 +692,11 @@ function AssetCard({
           {asset.license ? ` · ${asset.license}` : ""}
         </small>
       </div>
+      {asset.kind === "video" && !asset.proxyUrl && (
+        <small className="asset-proxy-note">
+          Cached preview unavailable; showing original media.
+        </small>
+      )}
       <div className="asset-actions">
         {onAdd && asset.kind !== "font" && (
           <button className="small-action" onClick={onAdd}>

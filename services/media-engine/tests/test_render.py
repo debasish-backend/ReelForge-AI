@@ -17,7 +17,14 @@ import pytest
 
 from reelforge_worker.font_setup import build_font_bundle
 from reelforge_worker.models import RenderRequest, validate_manifest
+from reelforge_worker import renderer
 from reelforge_worker.renderer import RenderError, render, validate_output
+from reelforge_worker import reliability
+from reelforge_worker.reliability import (
+    choose_encoder,
+    cleanup_stale_worker_files,
+    encoder_capabilities,
+)
 from fastapi.testclient import TestClient
 from reelforge_worker.jobs import IdempotencyConflict, JobManager
 from reelforge_worker.main import app
@@ -31,8 +38,7 @@ def _setup_storage(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     for name in ("fonts", "assets", "jobs", "exports", "temp"):
         (root / name).mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("STORAGE_ROOT", str(root))
-    bundle = build_font_bundle(REPO_ROOT)
-    shutil.copy2(bundle, root / "fonts" / "NotoSans-ReelForge.ttf")
+    build_font_bundle(root)
 
 
 @pytest.mark.skipif(
@@ -125,14 +131,27 @@ def test_optional_audio_is_mixed_as_aac(tmp_path: Path, monkeypatch: pytest.Monk
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="FFmpeg unavailable",
 )
-def test_music_loop_narration_ducking_and_limiter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_music_loop_narration_ducking_and_limiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     storage = tmp_path / "storage"
     _setup_storage(monkeypatch, storage)
     music = storage / "assets" / "music.wav"
     narration = storage / "assets" / "narration.wav"
     for path, frequency in ((music, 440), (narration, 1000)):
         subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=1", "-y", str(path)],
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={frequency}:duration=1",
+                "-y",
+                str(path),
+            ],
             check=True,
             capture_output=True,
             timeout=30,
@@ -142,27 +161,66 @@ def test_music_loop_narration_ducking_and_limiter(tmp_path: Path, monkeypatch: p
     manifest["schemaVersion"] = 2
     manifest["composition"]["durationFrames"] = 120
     manifest["tracks"][0]["durationFrames"] = 120
-    manifest["tracks"].append({
-        "id": str(uuid4()), "type": "audio", "zIndex": 3, "startFrame": 0,
-        "durationFrames": 120, "assetId": str(music_id), "sourceStartFrame": 0,
-        "gain": 4, "fadeInFrames": 0, "fadeOutFrames": 0, "loop": True,
-        "role": "music", "ducking": True,
-    })
-    manifest["tracks"].append({
-        "id": str(uuid4()), "type": "audio", "zIndex": 4, "startFrame": 0,
-        "durationFrames": 120, "assetId": str(music_id), "sourceStartFrame": 0,
-        "gain": 1, "fadeInFrames": 0, "fadeOutFrames": 0, "loop": True,
-        "role": "music", "ducking": True,
-    })
-    manifest["tracks"].append({
-        "id": str(uuid4()), "type": "audio", "zIndex": 5, "startFrame": 30,
-        "durationFrames": 60, "assetId": str(narration_id), "sourceStartFrame": 0,
-        "gain": 4, "fadeInFrames": 5, "fadeOutFrames": 5, "loop": False,
-        "role": "narration", "ducking": False,
-    })
+    manifest["tracks"].append(
+        {
+            "id": str(uuid4()),
+            "type": "audio",
+            "zIndex": 3,
+            "startFrame": 0,
+            "durationFrames": 120,
+            "assetId": str(music_id),
+            "sourceStartFrame": 0,
+            "gain": 4,
+            "fadeInFrames": 0,
+            "fadeOutFrames": 0,
+            "loop": True,
+            "role": "music",
+            "ducking": True,
+        }
+    )
+    manifest["tracks"].append(
+        {
+            "id": str(uuid4()),
+            "type": "audio",
+            "zIndex": 4,
+            "startFrame": 0,
+            "durationFrames": 120,
+            "assetId": str(music_id),
+            "sourceStartFrame": 0,
+            "gain": 1,
+            "fadeInFrames": 0,
+            "fadeOutFrames": 0,
+            "loop": True,
+            "role": "music",
+            "ducking": True,
+        }
+    )
+    manifest["tracks"].append(
+        {
+            "id": str(uuid4()),
+            "type": "audio",
+            "zIndex": 5,
+            "startFrame": 30,
+            "durationFrames": 60,
+            "assetId": str(narration_id),
+            "sourceStartFrame": 0,
+            "gain": 4,
+            "fadeInFrames": 5,
+            "fadeOutFrames": 5,
+            "loop": False,
+            "role": "narration",
+            "ducking": False,
+        }
+    )
     resolved = {
-        music_id: {"relativePath": "assets/music.wav", "sha256": hashlib.sha256(music.read_bytes()).hexdigest()},
-        narration_id: {"relativePath": "assets/narration.wav", "sha256": hashlib.sha256(narration.read_bytes()).hexdigest()},
+        music_id: {
+            "relativePath": "assets/music.wav",
+            "sha256": hashlib.sha256(music.read_bytes()).hexdigest(),
+        },
+        narration_id: {
+            "relativePath": "assets/narration.wav",
+            "sha256": hashlib.sha256(narration.read_bytes()).hexdigest(),
+        },
     }
     request = RenderRequest(manifest=validate_manifest(manifest), resolvedAssets=resolved)
     result = render(uuid4(), request, lambda _state, _value: None, threading.Event())
@@ -173,14 +231,39 @@ def test_music_loop_narration_ducking_and_limiter(tmp_path: Path, monkeypatch: p
 
     def tone_amplitude(start: float) -> float:
         decoded = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(start), "-t", "0.25", "-i", str(output), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"],
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                str(start),
+                "-t",
+                "0.25",
+                "-i",
+                str(output),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
             check=True,
             capture_output=True,
             timeout=30,
         ).stdout
         samples = struct.unpack(f"<{len(decoded) // 2}h", decoded)
-        cosine = sum(sample * math.cos(2 * math.pi * 440 * index / 8000) for index, sample in enumerate(samples))
-        sine = sum(sample * math.sin(2 * math.pi * 440 * index / 8000) for index, sample in enumerate(samples))
+        cosine = sum(
+            sample * math.cos(2 * math.pi * 440 * index / 8000)
+            for index, sample in enumerate(samples)
+        )
+        sine = sum(
+            sample * math.sin(2 * math.pi * 440 * index / 8000)
+            for index, sample in enumerate(samples)
+        )
         return 2 * math.hypot(cosine, sine) / (len(samples) * 32768)
 
     clear_music = tone_amplitude(0.2)
@@ -224,7 +307,25 @@ def test_v2_cinematic_effects_and_grapheme_reveal_render(
     storage = tmp_path / "storage"
     _setup_storage(monkeypatch, storage)
     image = storage / "assets" / "generated.png"
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x284:r=1", "-frames:v", "1", "-y", str(image)], check=True, capture_output=True, timeout=30)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x284:r=1",
+            "-frames:v",
+            "1",
+            "-y",
+            str(image),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
     image_id = uuid4()
     manifest = json.loads(json.dumps(FIXTURE))
     manifest["schemaVersion"] = 2
@@ -233,10 +334,37 @@ def test_v2_cinematic_effects_and_grapheme_reveal_render(
     manifest["tracks"][0]["durationFrames"] = 120
     manifest["tracks"][0]["content"] = "नमस्ते दुनिया\nଓଡ଼ିଆ ଭାଷା"
     manifest["tracks"][0]["animation"] = "line-reveal"
-    manifest["tracks"].append({"id": str(uuid4()), "type": "image", "zIndex": 0, "startFrame": 30, "durationFrames": 90, "assetId": str(image_id), "sourceStartFrame": 0, "fit": "cover", "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0}, "effects": [{"type": "pan-zoom", "amount": 0.4}, {"type": "vignette", "amount": 0.5}, {"type": "fade", "amount": 0.5}]})
-    request = RenderRequest(manifest=validate_manifest(manifest), resolvedAssets={image_id: {"relativePath": "assets/generated.png", "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}})
+    manifest["tracks"].append(
+        {
+            "id": str(uuid4()),
+            "type": "image",
+            "zIndex": 0,
+            "startFrame": 30,
+            "durationFrames": 90,
+            "assetId": str(image_id),
+            "sourceStartFrame": 0,
+            "fit": "cover",
+            "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0},
+            "effects": [
+                {"type": "pan-zoom", "amount": 0.4},
+                {"type": "vignette", "amount": 0.5},
+                {"type": "fade", "amount": 0.5},
+            ],
+        }
+    )
+    request = RenderRequest(
+        manifest=validate_manifest(manifest),
+        resolvedAssets={
+            image_id: {
+                "relativePath": "assets/generated.png",
+                "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+            }
+        },
+    )
     result = render(uuid4(), request, lambda _state, _value: None, threading.Event())
-    assert validate_output(storage / result["relativePath"], 360, 640, 30, 120, False)["frames"] == 120
+    assert (
+        validate_output(storage / result["relativePath"], 360, 640, 30, 120, False)["frames"] == 120
+    )
     manifest["schemaVersion"] = 1
     with pytest.raises(ValueError):
         validate_manifest(manifest)
@@ -245,7 +373,20 @@ def test_v2_cinematic_effects_and_grapheme_reveal_render(
 def test_v2_effects_require_explicit_amounts() -> None:
     manifest = json.loads(json.dumps(FIXTURE))
     manifest["schemaVersion"] = 2
-    manifest["tracks"].append({"id": str(uuid4()), "type": "image", "zIndex": 1, "startFrame": 0, "durationFrames": 120, "assetId": str(uuid4()), "sourceStartFrame": 0, "fit": "cover", "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0}, "effects": [{"type": "vignette"}]})
+    manifest["tracks"].append(
+        {
+            "id": str(uuid4()),
+            "type": "image",
+            "zIndex": 1,
+            "startFrame": 0,
+            "durationFrames": 120,
+            "assetId": str(uuid4()),
+            "sourceStartFrame": 0,
+            "fit": "cover",
+            "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0},
+            "effects": [{"type": "vignette"}],
+        }
+    )
     with pytest.raises(ValueError):
         validate_manifest(manifest)
 
@@ -287,7 +428,9 @@ def test_piper_voice_discovery_filters_declared_language_and_reports_license(
     model = voices / "fixture-hi.onnx"
     model.write_bytes(b"test catalog model marker")
     model.with_suffix(".onnx.json").write_text(
-        json.dumps({"language": {"code": "hi_IN", "name_native": "Hindi"}, "license": "Fixture license"}),
+        json.dumps(
+            {"language": {"code": "hi_IN", "name_native": "Hindi"}, "license": "Fixture license"}
+        ),
         encoding="utf-8",
     )
     monkeypatch.setenv("PIPER_EXECUTABLE", sys.executable)
@@ -341,9 +484,7 @@ def test_worker_restart_recovers_attempt_without_restarting_render(
     assert recovered.sequence == 9
     assert restarted_process.start(request, job_id=attempt_id) == recovered
     with pytest.raises(IdempotencyConflict):
-        restarted_process.start(
-            request.model_copy(update={"profile": "final"}), job_id=attempt_id
-        )
+        restarted_process.start(request.model_copy(update={"profile": "final"}), job_id=attempt_id)
 
 
 def _short_request(profile: str = "preview") -> RenderRequest:
@@ -354,6 +495,133 @@ def _short_request(profile: str = "preview") -> RenderRequest:
     text["animation"] = "pop"
     text["content"] = "नमस्ते / ଓଡ଼ିଆ"
     return RenderRequest(manifest=validate_manifest(manifest), profile=profile)
+
+
+def test_encoder_diagnostics_smoke_test_real_installed_encoders() -> None:
+    encoder_capabilities.cache_clear()
+    result = encoder_capabilities()
+    assert result["available"] is True
+    encoders = result["encoders"]
+    assert isinstance(encoders, dict)
+    selected = result["selected"]
+    assert selected in ("h264_qsv", "libx264")
+    assert encoders[selected]["smokeTest"] is True
+
+
+def test_encoder_selection_reports_cpu_fallback_when_qsv_is_unusable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reliability,
+        "encoder_capabilities",
+        lambda: {
+            "selected": "libx264",
+            "fallbackReason": "h264_qsv smoke test failed",
+        },
+    )
+    selected = choose_encoder()
+    assert selected.name == "libx264"
+    assert selected.fallback_reason == "h264_qsv smoke test failed"
+
+
+def test_missing_ffmpeg_reports_a_stable_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    encoder_capabilities.cache_clear()
+    monkeypatch.setattr(renderer.shutil, "which", lambda _name: None)
+    with pytest.raises(RenderError) as error:
+        render(uuid4(), _short_request(), lambda _state, _value: None, threading.Event())
+    assert error.value.code == "CODEC_MISSING"
+    assert not list((storage / "temp").iterdir())
+    encoder_capabilities.cache_clear()
+
+
+def test_disk_guard_fails_before_creating_render_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    usage_type = type(shutil.disk_usage(storage))
+    monkeypatch.setattr(
+        renderer.shutil,
+        "disk_usage",
+        lambda _path: usage_type(total=100, used=99, free=1),
+    )
+    with pytest.raises(RenderError) as error:
+        render(uuid4(), _short_request(), lambda _state, _value: None, threading.Event())
+    assert error.value.code == "DISK_SPACE_LOW"
+    assert not list((storage / "temp").iterdir())
+
+
+def test_corrupt_video_is_rejected_after_checksum_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    _setup_storage(monkeypatch, storage)
+    corrupt = storage / "assets" / "broken.mp4"
+    corrupt.write_bytes(b"this is not a video container")
+    asset_id = uuid4()
+    manifest = {
+        "schemaVersion": 1,
+        "projectId": str(uuid4()),
+        "composition": {"width": 360, "height": 640, "fps": 30, "durationFrames": 120},
+        "tracks": [
+            {
+                "id": str(uuid4()),
+                "type": "video",
+                "zIndex": 0,
+                "startFrame": 0,
+                "durationFrames": 120,
+                "assetId": str(asset_id),
+                "sourceStartFrame": 0,
+                "fit": "cover",
+                "transform": {"x": 0, "y": 0, "scale": 1, "rotation": 0},
+                "effects": [],
+            }
+        ],
+        "export": {
+            "format": "mp4",
+            "videoCodec": "libx264",
+            "pixelFormat": "yuv420p",
+            "faststart": True,
+        },
+    }
+    request = RenderRequest(
+        manifest=validate_manifest(manifest),
+        resolvedAssets={
+            asset_id: {
+                "relativePath": "assets/broken.mp4",
+                "sha256": hashlib.sha256(corrupt.read_bytes()).hexdigest(),
+            }
+        },
+    )
+    with pytest.raises(RenderError) as error:
+        render(uuid4(), request, lambda _state, _value: None, threading.Event())
+    assert error.value.code == "ASSET_INVALID"
+
+
+def test_cleanup_removes_only_old_uuid_scoped_render_files(tmp_path: Path) -> None:
+    storage = tmp_path / "storage"
+    for directory in ("temp", "exports"):
+        (storage / directory).mkdir(parents=True)
+    stale_id = uuid4()
+    active_id = uuid4()
+    stale_dir = storage / "temp" / str(stale_id)
+    active_dir = storage / "temp" / str(active_id)
+    stale_dir.mkdir()
+    active_dir.mkdir()
+    stale_part = storage / "exports" / f".{stale_id}.part.mp4"
+    stale_part.write_bytes(b"partial")
+    old_time = time.time() - 100
+    os.utime(stale_dir, (old_time, old_time))
+    os.utime(stale_part, (old_time, old_time))
+    removed = cleanup_stale_worker_files(storage, older_than_seconds=10, active_job=active_id)
+    assert removed == 2
+    assert not stale_dir.exists()
+    assert active_dir.exists()
+    assert not stale_part.exists()
 
 
 @pytest.mark.skipif(

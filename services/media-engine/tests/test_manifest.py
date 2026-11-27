@@ -10,7 +10,9 @@ from fastapi.testclient import TestClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VALID = json.loads((REPO_ROOT / "templates/sample-manifest.json").read_text(encoding="utf-8"))
-INVALID = json.loads((REPO_ROOT / "templates/fixtures/invalid-manifest.json").read_text(encoding="utf-8"))
+INVALID = json.loads(
+    (REPO_ROOT / "templates/fixtures/invalid-manifest.json").read_text(encoding="utf-8")
+)
 
 
 def test_sample_manifest_is_accepted() -> None:
@@ -34,5 +36,19 @@ def test_worker_health_and_authenticated_validator(monkeypatch: pytest.MonkeyPat
     client = TestClient(app)
     assert client.get("/health").json()["service"] == "worker"
     assert client.post("/internal/manifest/validate", json=VALID).status_code == 401
-    assert client.post("/internal/manifest/validate", json=VALID, headers={"Authorization": f"Bearer {'t' * 40}"}).status_code == 200
-    assert client.post("/internal/manifest/validate", json=INVALID, headers={"Authorization": f"Bearer {'t' * 40}"}).status_code == 422
+    assert (
+        client.post(
+            "/internal/manifest/validate",
+            json=VALID,
+            headers={"Authorization": f"Bearer {'t' * 40}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/internal/manifest/validate",
+            json=INVALID,
+            headers={"Authorization": f"Bearer {'t' * 40}"},
+        ).status_code
+        == 422
+    )

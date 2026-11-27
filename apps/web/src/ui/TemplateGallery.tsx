@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import "./templates.css";
-
-const BASE = "http://127.0.0.1:3000/api/v1";
+import { API_BASE, API_ORIGIN } from "../api-origin";
+const BASE = API_BASE;
 type Template = {
   slug: string;
   name: string;
@@ -257,7 +257,7 @@ export function TemplateGallery({
             aria-label={`${chosen.name} template preview`}
             style={{
               background: selectedAsset?.thumbnailUrl
-                ? `linear-gradient(#0005, #0009), url(http://127.0.0.1:3000${selectedAsset.thumbnailUrl}) center/cover`
+                ? `linear-gradient(#0005, #0009), url(${API_ORIGIN}${selectedAsset.thumbnailUrl}) center/cover`
                 : chosen.design.background,
             }}
           >

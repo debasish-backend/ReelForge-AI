@@ -149,6 +149,8 @@ export class RenderQueueService implements OnModuleDestroy {
   private readonly token: string;
   private readonly timeoutMs: number;
   private stopping = true;
+  private maintenancePaused = false;
+  private cycleRunning = false;
   private timer?: NodeJS.Timeout;
   private lastCycleWarningAt = 0;
 
@@ -209,6 +211,16 @@ export class RenderQueueService implements OnModuleDestroy {
 
   /** Process one reconciliation or dispatch step. Safe to call from the scheduler and tests. */
   async processNext(): Promise<void> {
+    if (this.maintenancePaused || this.cycleRunning) return;
+    this.cycleRunning = true;
+    try {
+      await this.processNextCycle();
+    } finally {
+      this.cycleRunning = false;
+    }
+  }
+
+  private async processNextCycle(): Promise<void> {
     const active = await this.database.renderJob.findFirst({
       where: { workerSlot: SLOT },
       include: {
@@ -222,6 +234,26 @@ export class RenderQueueService implements OnModuleDestroy {
     }
     const claimed = await this.claimNext();
     if (claimed) await this.reconcileActive(claimed);
+  }
+
+  async pauseForMaintenance(): Promise<() => void> {
+    this.maintenancePaused = true;
+    const deadline = Date.now() + 10_000;
+    while (this.cycleRunning && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    if (this.cycleRunning) {
+      this.maintenancePaused = false;
+      throw new ConflictException({
+        code: "QUEUE_BUSY",
+        message: "The render queue did not reach a safe maintenance point",
+      });
+    }
+    let resumed = false;
+    return () => {
+      if (resumed) return;
+      resumed = true;
+      this.maintenancePaused = false;
+    };
   }
 
   async create(value: unknown) {

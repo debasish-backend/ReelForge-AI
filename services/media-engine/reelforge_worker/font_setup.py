@@ -15,8 +15,8 @@ def repository_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def build_font_bundle(root: Path | None = None) -> Path:
-    repo = root or repository_root()
+def build_font_bundle(storage_root: Path | None = None) -> Path:
+    repo = repository_root()
     node_modules = repo / "node_modules" / "@fontsource"
     sources = [
         node_modules / "noto-sans" / "files" / "noto-sans-latin-400-normal.woff",
@@ -28,7 +28,10 @@ def build_font_bundle(root: Path | None = None) -> Path:
     ]
     if not all(path.is_file() for path in sources):
         raise RuntimeError("Pinned Noto Sans OFL font subsets are missing; rerun pnpm install")
-    destination = repo / "storage" / "fonts" / "NotoSans-ReelForge.ttf"
+    configured_root = storage_root or Path(os.environ.get("STORAGE_ROOT", str(repo / "storage")))
+    if not configured_root.is_absolute():
+        raise RuntimeError("STORAGE_ROOT must be an absolute path")
+    destination = configured_root.resolve() / "fonts" / "NotoSans-ReelForge.ttf"
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".ttf", delete=False) as temp:
         temp_path = Path(temp.name)
